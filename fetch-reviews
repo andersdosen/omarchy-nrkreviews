@@ -39,6 +39,7 @@ trap cleanup EXIT
 # fixed, known host, so a redirect response is simply rejected below by
 # the status check.
 curl -sS \
+  -g \
   --compressed \
   --max-time "$timeout" \
   --max-filesize "$max_bytes" \
@@ -51,15 +52,19 @@ if [[ $status -ne 0 ]]; then
   exit 1
 fi
 
-headers=$(tr -d '\r' <"$header_file")
+{ read -r code; read -r content_type; } < <(
+  tr -d '\r' <"$header_file" | awk '
+    /^HTTP\//                      { code = $2; ct = ""; next }
+    tolower($0) ~ /^content-type:/ { sub(/^[^:]*:[ \t]*/, ""); ct = tolower($0) }
+    END                            { print code; print ct }
+  '
+)
 
-code=$(printf '%s\n' "$headers" | awk 'NR==1{print $2}')
 if [[ "$code" != "200" ]]; then
   echo "fetch-reviews: unexpected HTTP status: $code" >&2
   exit 1
 fi
 
-content_type=$(printf '%s\n' "$headers" | awk -F': ' 'tolower($1)=="content-type"{print tolower($2); exit}')
 case "$content_type" in
   application/json*) ;;
   *)

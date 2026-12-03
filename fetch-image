@@ -19,12 +19,18 @@ usage() { echo "usage: $(basename "$0") <url> <output-path>" >&2; exit 2; }
 
 url=$1
 out=$2
-tmp="$out.part"
 
 # Already cached from an earlier fetch — a given derivate's bytes don't
 # change, so there's nothing to revalidate.
 [[ -s "$out" ]] && exit 0
 
+out_dir=$(dirname "$out")
+if ! mkdir -p "$out_dir"; then
+  echo "fetch-image: failed to create cache directory: $out_dir" >&2
+  exit 1
+fi
+
+tmp=$(mktemp "${out}.part.XXXXXX") || exit 1
 cleanup() { rm -f "$tmp"; }
 trap cleanup EXIT
 
@@ -42,7 +48,7 @@ while :; do
     exit 1
   fi
 
-  rm -f "$tmp"
+  : >"$tmp"
   # -D- dumps response headers to stdout (captured below); -o writes the
   # body to $tmp. --max-filesize enforces the byte cap against the actual
   # downloaded bytes as they arrive, not just a declared Content-Length.
@@ -50,6 +56,7 @@ while :; do
   # handled manually below so its target host can be revalidated before
   # it's ever requested.
   headers=$(curl -sS \
+    -g \
     --max-time "$per_request_timeout" \
     --max-filesize "$max_bytes" \
     --max-redirs 0 \
@@ -64,10 +71,10 @@ while :; do
 
   { read -r code; read -r location; read -r content_type; } < <(
     printf '%s\n' "$headers" | tr -d '\r' | awk '
-      NR==1                           { print $2; next }
-      tolower($0) ~ /^location:/      { sub(/^[^:]*:[ \t]*/, ""); loc = $0 }
-      tolower($0) ~ /^content-type:/  { sub(/^[^:]*:[ \t]*/, ""); ct = tolower($0) }
-      END                             { print loc; print ct }
+      /^HTTP\//                      { code = $2; loc = ""; ct = ""; next }
+      tolower($0) ~ /^location:/     { sub(/^[^:]*:[ \t]*/, ""); loc = $0 }
+      tolower($0) ~ /^content-type:/ { sub(/^[^:]*:[ \t]*/, ""); ct = tolower($0) }
+      END                            { print code; print loc; print ct }
     '
   )
 
@@ -87,18 +94,21 @@ while :; do
       ;;
     200)
       case "$content_type" in
-        image/*) ;;
+        image/jpeg*|image/png*|image/webp*|image/gif*|image/avif*) ;;
         *)
           echo "fetch-image: unexpected content-type: $content_type" >&2
           exit 1
           ;;
       esac
       size=$(stat -c%s "$tmp" 2>/dev/null || wc -c <"$tmp")
-      if (( size > max_bytes )); then
-        echo "fetch-image: response exceeded byte cap" >&2
+      if (( size <= 0 || size > max_bytes )); then
+        echo "fetch-image: unexpected response size: $size" >&2
         exit 1
       fi
-      mv "$tmp" "$out"
+      if ! mv "$tmp" "$out"; then
+        echo "fetch-image: failed to move temp file into place" >&2
+        exit 1
+      fi
       trap - EXIT
       exit 0
       ;;

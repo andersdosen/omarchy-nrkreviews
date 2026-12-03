@@ -2,65 +2,142 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
-import "Strings.js" as Strings
 
 // Singleton background service (kinds: ["service", ...] in manifest.json)
 // — instantiated once regardless of how many monitors the bar renders on,
 // unlike the bar-widget (Panel.qml), which is a fully separate component
 // instance per monitor. Owns everything that must only ever run once:
-// settings persistence, the periodic new-review poll, the suspend/resume
-// watcher, and desktop notifications. Panel.qml reaches this via
-// `bar.shell.serviceFor(moduleName)` (see andersdosen.nrkreviews's own
-// Panel.qml, and the third-party io.github.kallupx.oma-mullvad plugin for
-// the same pattern) and reads/calls it as `root.svc.*`.
+// settings persistence, stale-while-revalidate feed cache, the periodic
+// new-review poll, thumbnail cache pruning/optional prefetch, the
+// suspend/resume watcher, and desktop notifications.
 Item {
   id: root
 
   // Injected by the host once available — not present at construction.
   property var shell: null
 
-  readonly property string fetchReviewsHelper: Qt.resolvedUrl("fetch-reviews").toString().replace(/^file:\/\//, "")
+  function resolvedLocalPath(rel) {
+    var raw = Qt.resolvedUrl(rel).toString().replace(/^file:\/\//, "")
+    try { return decodeURIComponent(raw) } catch (e) { return raw }
+  }
 
-  // omarchy-notification-send's -i/--icon only matches a system icon-theme
-  // name or an installed .desktop entry's icon (confirmed by reading the
-  // shell's own notifications/Icons.js and Toast.qml — "nothing here
-  // touches a file" for that field), neither of which this plugin has.
-  // --image is the one that actually loads an arbitrary sender-supplied
-  // file (through Security.localImageUrl), so that's what points at our
-  // own bundled icon below.
-  readonly property string notificationIcon: Qt.resolvedUrl("icon.svg").toString().replace(/^file:\/\//, "")
+  readonly property string fetchReviewsHelper: root.resolvedLocalPath("fetch-reviews")
+  readonly property string fetchImageHelper: root.resolvedLocalPath("fetch-image")
 
-  // Threads the user's Settings → Language choice through every Strings.t()
-  // call in this file, so a background poll's notification text honors it
-  // too (not just Panel.qml's live UI).
-  function tr(key) { return Strings.t(key, root.languageOverride) }
+  // --image loads an arbitrary sender-supplied file through
+  // Security.localImageUrl (whereas -i/--icon only matches system icon themes
+  // or installed .desktop entries).
+  readonly property string notificationIcon: root.resolvedLocalPath("icon.svg")
+
+  readonly property string thumbCacheHome: Quickshell.env("XDG_CACHE_HOME") || (Quickshell.env("HOME") + "/.cache")
+  readonly property string thumbCacheDir: root.thumbCacheHome + "/omarchy-nrkreviews/thumbs"
+
+  Catalog {
+    id: catalog
+    overrideLanguage: root.languageOverride
+  }
+
+  function tr(key) { return catalog.t(key) }
+  function trn(key, count) { return catalog.tn(key, count) }
+
+  // ---------- cached "All" feed (stale-while-revalidate) ----------
+
+  property var cachedAllResults: []
+  property string cachedAllCursor: ""
+  property bool cachedAllHasNextPage: false
+
+  function updateCachedAll(items, cursor, hasNextPage) {
+    if (!Array.isArray(items)) return
+    root.cachedAllResults = items.slice()
+    root.cachedAllCursor = String(cursor || "")
+    root.cachedAllHasNextPage = !!(hasNextPage && root.cachedAllCursor)
+  }
+
+  function mergePolledIntoCache(plugs, pollCursor, pollHasNextPage) {
+    if (!Array.isArray(plugs) || plugs.length === 0) return
+    if (root.cachedAllResults.length === 0) {
+      root.updateCachedAll(plugs, pollCursor, pollHasNextPage)
+      return
+    }
+    var seen = ({})
+    var merged = []
+    for (var i = 0; i < plugs.length && merged.length < 10; i++) {
+      var u = String(plugs[i].url || "")
+      if (!u || seen[u]) continue
+      seen[u] = true
+      merged.push(plugs[i])
+    }
+    for (var j = 0; j < root.cachedAllResults.length && merged.length < 10; j++) {
+      var cu = String(root.cachedAllResults[j].url || "")
+      if (!cu || seen[cu]) continue
+      seen[cu] = true
+      merged.push(root.cachedAllResults[j])
+    }
+    root.cachedAllResults = merged
+  }
 
   // ---------- settings persistence ----------
 
   // Persisted across shell restarts under ~/.local/state/omarchy/settings/,
-  // NOT under the plugin's own directory — the whole plugins/ tree is
-  // watched by inotify, and a write from inside it (even from the plugin's
-  // own code) triggers a disruptive full plugin reload. Matches the same
-  // convention as first-party `weather` (weather.json) and third-party
-  // `andrewbacon.canon` (canon.json).
+  // NOT under the plugin's own directory (which is watched by inotify).
   property string lastSeenUrl: ""
+  property var seenUrls: []
   property bool settingsLoaded: false
   property bool hasUnseen: false
+  property int openPanelCount: 0
+  property string _lastWrittenJson: ""
 
-  // Options the settings-panel slider snaps to (minutes). 20 is the
-  // default; the slider works on the index into this list rather than the
-  // minute value directly, since the gaps aren't even (10/20/30/60).
+  // Options the settings-panel slider snaps to (minutes).
   readonly property var refreshIntervalOptions: [10, 20, 30, 60]
   property bool backgroundRefreshEnabled: true
   property int refreshIntervalMinutes: 20
   property bool notificationsEnabled: true
+  // Empty array means "notify for all categories".
+  property var notifyCategories: []
+  // Prefetch thumbnails for polled reviews in the background (on by default
+  // while background refresh is enabled; toggleable in Settings).
+  property bool prefetchThumbnailsEnabled: true
 
-  // "" means "System" (follow Qt.locale()); otherwise one of Strings.js's
-  // language codes. Validated against the known table in Strings.currentLanguage
-  // itself, not here — an unrecognized/stale code (e.g. a language dropped
-  // in a later version) just falls back to System rather than needing a
-  // guard on every read.
+  // "" means "System" (follow Omarchy's I18n.language); otherwise a code from
+  // Catalog.qml.
   property string languageOverride: ""
+
+  readonly property var categoryTypesMap: ({
+    list: [],
+    literature: ["literature"],
+    filmAndSeries: ["film", "series"],
+    games: ["games"],
+    art: ["art"],
+    stageArts: ["musical", "opera", "theater", "dance"],
+    music: ["music", "concert"],
+    humor: ["humor"],
+    show: ["show"],
+    architecture: ["architecture"]
+  })
+
+  function sanitizeNotifyCategories(raw) {
+    if (!Array.isArray(raw)) return []
+    var out = []
+    for (var i = 0; i < raw.length; i++) {
+      var id = String(raw[i] || "")
+      if (Object.prototype.hasOwnProperty.call(root.categoryTypesMap, id) && out.indexOf(id) < 0)
+        out.push(id)
+    }
+    return out
+  }
+
+  function itemMatchesNotifyCategories(item) {
+    if (!root.notifyCategories || root.notifyCategories.length === 0) return true
+    if (!item) return false
+    var rt = String(item.reviewType || "")
+    for (var i = 0; i < root.notifyCategories.length; i++) {
+      var catId = root.notifyCategories[i]
+      if (catId === "list" && item.type === "review-collection") return true
+      var types = root.categoryTypesMap[catId]
+      if (types && types.indexOf(rt) >= 0) return true
+    }
+    return false
+  }
 
   FileView {
     id: settingsFile
@@ -69,42 +146,63 @@ Item {
     atomicWrites: true
     printErrors: false
     onLoaded: {
+      var raw = String(text() || "")
+      if (root.settingsLoaded && raw === root._lastWrittenJson) return
       try {
-        var data = JSON.parse(text())
-        root.lastSeenUrl = (data && data.lastSeenUrl) || ""
+        var data = JSON.parse(raw)
+        root.lastSeenUrl = (data && typeof data.lastSeenUrl === "string") ? data.lastSeenUrl : ""
+        if (data && Array.isArray(data.seenUrls)) {
+          root.seenUrls = data.seenUrls
+            .filter(function(u) { return typeof u === "string" && u.length > 0 })
+            .slice(0, root.pollCount)
+        } else {
+          root.seenUrls = root.lastSeenUrl ? [root.lastSeenUrl] : []
+        }
+        root.hasUnseen = data && typeof data.hasUnseen === "boolean" ? data.hasUnseen : false
         root.backgroundRefreshEnabled = data && typeof data.backgroundRefreshEnabled === "boolean"
           ? data.backgroundRefreshEnabled : true
         root.refreshIntervalMinutes = data && root.refreshIntervalOptions.indexOf(data.refreshIntervalMinutes) >= 0
           ? data.refreshIntervalMinutes : 20
         root.notificationsEnabled = data && typeof data.notificationsEnabled === "boolean"
           ? data.notificationsEnabled : true
+        root.notifyCategories = data ? root.sanitizeNotifyCategories(data.notifyCategories) : []
+        root.prefetchThumbnailsEnabled = data && typeof data.prefetchThumbnailsEnabled === "boolean"
+          ? data.prefetchThumbnailsEnabled : true
         root.languageOverride = (data && typeof data.languageOverride === "string") ? data.languageOverride : ""
       } catch (e) {
         root.lastSeenUrl = ""
+        root.seenUrls = []
+        root.hasUnseen = false
         root.backgroundRefreshEnabled = true
         root.refreshIntervalMinutes = 20
         root.notificationsEnabled = true
+        root.notifyCategories = []
+        root.prefetchThumbnailsEnabled = true
         root.languageOverride = ""
       }
       root.settingsLoaded = true
       if (root.backgroundRefreshEnabled) root.startResumeWatcher()
+      else root.stopResumeWatcher()
     }
     onLoadFailed: {
       root.lastSeenUrl = ""
+      root.seenUrls = []
+      root.hasUnseen = false
       root.backgroundRefreshEnabled = true
       root.refreshIntervalMinutes = 20
       root.notificationsEnabled = true
+      root.notifyCategories = []
+      root.prefetchThumbnailsEnabled = true
       root.languageOverride = ""
       root.settingsLoaded = true
       if (root.backgroundRefreshEnabled) root.startResumeWatcher()
+      else root.stopResumeWatcher()
     }
     onFileChanged: reload()
   }
 
   // FileView's implicit first read can race component construction and
-  // never fire onLoaded/onLoadFailed — self-correct with one bounded retry
-  // rather than leaving settingsLoaded stuck false forever (same race
-  // omarchy.weather's own FileView comment warns about).
+  // never fire onLoaded/onLoadFailed — self-correct with one bounded retry.
   Timer {
     interval: 1200
     running: !root.settingsLoaded
@@ -113,109 +211,149 @@ Item {
 
   function persistSettings() {
     if (!root.settingsLoaded) return
-    settingsFile.setText(JSON.stringify({
+    var payload = JSON.stringify({
       lastSeenUrl: root.lastSeenUrl,
+      seenUrls: root.seenUrls,
+      hasUnseen: root.hasUnseen,
       backgroundRefreshEnabled: root.backgroundRefreshEnabled,
       refreshIntervalMinutes: root.refreshIntervalMinutes,
       notificationsEnabled: root.notificationsEnabled,
+      notifyCategories: root.notifyCategories,
+      prefetchThumbnailsEnabled: root.prefetchThumbnailsEnabled,
       languageOverride: root.languageOverride
-    }))
+    })
+    root._lastWrittenJson = payload
+    settingsFile.setText(payload)
   }
 
   function setLanguageOverride(code) {
-    root.languageOverride = code
+    var next = String(code || "")
+    if (next === root.languageOverride) return
+    root.languageOverride = next
     root.persistSettings()
   }
 
   function setBackgroundRefreshEnabled(enabled) {
-    root.backgroundRefreshEnabled = enabled
+    var next = !!enabled
+    if (next === root.backgroundRefreshEnabled) return
+    root.backgroundRefreshEnabled = next
     root.persistSettings()
-    if (enabled) root.startResumeWatcher()
+    if (next) root.startResumeWatcher()
     else root.stopResumeWatcher()
   }
 
   function setRefreshIntervalMinutes(minutes) {
+    if (root.refreshIntervalOptions.indexOf(minutes) < 0) return
+    if (minutes === root.refreshIntervalMinutes) return
     root.refreshIntervalMinutes = minutes
     root.persistSettings()
   }
 
   function setNotificationsEnabled(enabled) {
-    root.notificationsEnabled = enabled
+    var next = !!enabled
+    if (next === root.notificationsEnabled) return
+    root.notificationsEnabled = next
     root.persistSettings()
   }
 
-  // Records the newest item from a just-fetched "All"-category page as
-  // seen, clearing the badge — called by Panel.qml both when the user
-  // opens the panel (they're looking right at the list) and to seed state
-  // on first run.
-  function markSeen(url) {
-    if (!url) return
-    root.lastSeenUrl = url
+  function setNotifyCategories(categories) {
+    var next = root.sanitizeNotifyCategories(categories)
+    if (JSON.stringify(next) === JSON.stringify(root.notifyCategories)) return
+    root.notifyCategories = next
+    root.persistSettings()
+  }
+
+  function setPrefetchThumbnailsEnabled(enabled) {
+    var next = !!enabled
+    if (next === root.prefetchThumbnailsEnabled) return
+    root.prefetchThumbnailsEnabled = next
+    root.persistSettings()
+    if (!next) {
+      root._prefetchQueue = []
+      prefetchProc.running = false
+    } else if (root.cachedAllResults.length > 0) {
+      root.enqueueThumbnailPrefetch(root.cachedAllResults.slice(0, root.pollCount))
+    }
+  }
+
+  function panelOpened() {
+    root.openPanelCount += 1
+  }
+
+  function panelClosed() {
+    root.openPanelCount = Math.max(0, root.openPanelCount - 1)
+  }
+
+  // Records the newest items from a just-fetched "All"-category page as
+  // seen, clearing the badge. Storing up to pollCount URLs protects against
+  // a single retracted/unpinned top item causing all remaining items to look
+  // "new".
+  function markSeen(url, recentUrls) {
+    var urls = []
+    if (Array.isArray(recentUrls)) {
+      for (var i = 0; i < recentUrls.length && urls.length < root.pollCount; i++) {
+        var u = String(recentUrls[i] || "")
+        if (u && urls.indexOf(u) < 0) urls.push(u)
+      }
+    }
+    var primary = String(url || "")
+    if (primary && urls.indexOf(primary) < 0) urls.unshift(primary)
+    if (urls.length === 0) return
+    urls = urls.slice(0, root.pollCount)
+    var changed = root.lastSeenUrl !== urls[0]
+      || root.hasUnseen !== false
+      || JSON.stringify(root.seenUrls) !== JSON.stringify(urls)
+    root.lastSeenUrl = urls[0]
+    root.seenUrls = urls
     root.hasUnseen = false
-    root.persistSettings()
+    if (changed) root.persistSettings()
   }
 
-  // Called by Panel.qml the instant its popup opens, ahead of markSeen()
-  // confirming it once the fresh fetch lands — the user is about to be
-  // looking right at the list either way.
   function clearUnseen() {
+    if (!root.hasUnseen) return
     root.hasUnseen = false
+    root.persistSettings()
   }
 
-  // Mirrors Panel.qml's openResult() guard of the same name — kept as an
-  // independent copy rather than a shared import since Service.qml and
-  // Panel.qml are separate component instances (same convention already
-  // used for fetchReviewsHelper). item.url is NRK's own API data; requiring
-  // https:// + an nrk.no host before it's ever handed to a launcher argv
-  // matches the one check omarchy-launch-browser itself doesn't do.
   function isTrustedReviewUrl(url) {
-    return /^https:\/\/([a-z0-9-]+\.)*nrk\.no\//i.test(String(url || ""))
+    var s = String(url || "")
+    if (!s || s.length > 4096) return false
+    if (/[\x00-\x20\x7f-\x9f\\<>"']/.test(s)) return false
+    return /^https:\/\/([a-z0-9-]+\.)*nrk\.no\//i.test(s)
+  }
+
+  function isTrustedImageSrc(url) {
+    return /^https:\/\/bilder\.nrk\.no\//i.test(String(url || ""))
+  }
+
+  // Omarchy's notification daemon renders notification bodies with
+  // Text.StyledText after decoding HTML entities (up to 3 passes) and
+  // linkifying bare http(s):// URLs (notifications/Markup.js). Neutralize
+  // angle brackets, entity prefixes, and URL schemes so untrusted API titles
+  // always render as literal text.
+  function sanitizeNotificationText(raw) {
+    var s = String(raw || "")
+      .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
+      .trim()
+      .slice(0, 500)
+    s = s.replace(/</g, "\u2039").replace(/>/g, "\u203a")
+    s = s.replace(/&(?=#|[a-z]+;)/gi, "&\u200b")
+    s = s.replace(/(https?):\/\//gi, "$1:\u200b//")
+    return s
   }
 
   function notifyNewReviews(newItems, countUnknown) {
     if (!newItems || newItems.length === 0) return
-    // The bar badge (hasUnseen) is unconditional — this toggle only
-    // controls the desktop notification itself.
     if (!root.notificationsEnabled) return
     var headline = newItems.length === 1 ? root.tr("notifyTitleOne") : root.tr("notifyTitleMany")
-    var body = String(newItems[0].title || "")
+    var body = root.sanitizeNotificationText(newItems[0].title)
     if (newItems.length > 1) {
+      var extraCount = newItems.length - 1
       body += countUnknown
         ? " (" + root.tr("notifyAndMore") + ")"
-        : " (+" + (newItems.length - 1) + " " + root.tr("notifyMoreSuffix") + ")"
+        : " (" + root.trn("notifyMore", extraCount).arg(I18n.formatNumber(extraCount)) + ")"
     }
-    // omarchy-notification-send takes this as its second positional
-    // ("description") and only treats it as literal text if it doesn't
-    // exactly match one of its own recognized flags (confirmed by reading
-    // /usr/share/omarchy/bin/omarchy-notification-send's known_flag()) — a
-    // title that happens to equal e.g. "--urgency=critical" or
-    // "--replace-id=1234" is silently parsed as that option instead, which
-    // can raise this notification's urgency or hijack another active one by
-    // numeric id, with the --exec click-argv right after it left untouched
-    // either way (so nothing errors to reveal it). Every such flag there
-    // necessarily starts with "-", so forcing this string not to (one
-    // leading space, imperceptible) defangs the whole class generically —
-    // including any flag the helper adds later, not just today's set.
     if (body.charAt(0) === "-") body = " " + body
-    // -g/--glyph is accepted but the shell's notification history doesn't
-    // surface Nerd Font private-use glyphs (confirmed with a direct manual
-    // omarchy-notification-send call, same empty "glyph" result) — skip it
-    // rather than ship a flag with no visible effect.
-    //
-    // --exec sets the click-to-launch hint the shell's own notification
-    // service reads (omarchy-exec-argv). With exactly one new review (the
-    // common case) and a URL that passes the same trust check openResult()
-    // uses, send the click straight to that review. With several new
-    // reviews there's no single "the" one to deep-link to (and no trusted
-    // URL should be used as a fallback pick either), so open our own panel
-    // instead via the shell's bar-widget summon IPC — confirmed live that
-    // `omarchy-shell shell summon <id> {}` correctly opens the right
-    // monitor's popup, unlike calling our own per-monitor IpcHandler
-    // directly (only one of the duplicate registrations is reachable).
-    // execArgv (not execDetached) throughout since headline/body/url come
-    // from NRK's API, not something this plugin controls; no shell
-    // involved means nothing in that text can be (mis)interpreted as
-    // anything but literal argv data.
     var clickArgv = (newItems.length === 1 && root.isTrustedReviewUrl(newItems[0].url))
       ? ["omarchy-launch-browser", String(newItems[0].url)]
       : ["omarchy-shell", "shell", "summon", "andersdosen.nrkreviews", "{}"]
@@ -225,6 +363,103 @@ Item {
       headline, body,
       "--exec"
     ].concat(clickArgv))
+  }
+
+  // ---------- optional thumbnail prefetch ----------
+
+  property var _prefetchQueue: []
+
+  function thumbSrcForItem(item) {
+    if (!item || !item.imgSrcSet) return ""
+    var variants = []
+    var re = /(\S+)\s+(\d+)w/g
+    var m
+    while ((m = re.exec(String(item.imgSrcSet || ""))) !== null)
+      variants.push({ url: m[1], width: parseInt(m[2], 10) })
+    if (variants.length === 0) return ""
+    for (var i = 0; i < variants.length; i++)
+      if (variants[i].width === 160) return variants[i].url
+    variants.sort(function(a, b) { return a.width - b.width })
+    return variants[0].url
+  }
+
+  function thumbKeyForUrl(url) {
+    var m = /^https:\/\/bilder\.nrk\.no\/([A-Za-z0-9_-]+)\?/.exec(String(url || ""))
+    return (m && /^[A-Za-z0-9_-]+$/.test(m[1])) ? m[1] : ""
+  }
+
+  function enqueueThumbnailPrefetch(items) {
+    if (!root.prefetchThumbnailsEnabled || !Array.isArray(items)) return
+    var queue = root._prefetchQueue.slice()
+    for (var i = 0; i < items.length && queue.length < root.pollCount; i++) {
+      var src = root.thumbSrcForItem(items[i])
+      var key = root.thumbKeyForUrl(src)
+      if (!key || !root.isTrustedImageSrc(src)) continue
+      var outPath = root.thumbCacheDir + "/" + key + ".jpg"
+      var duplicate = false
+      for (var j = 0; j < queue.length; j++) {
+        if (queue[j].outPath === outPath) { duplicate = true; break }
+      }
+      if (!duplicate) queue.push({ src: src, outPath: outPath })
+    }
+    root._prefetchQueue = queue
+    root.pumpPrefetchQueue()
+  }
+
+  function pumpPrefetchQueue() {
+    if (!root.prefetchThumbnailsEnabled || prefetchProc.running) return
+    if (!root._prefetchQueue || root._prefetchQueue.length === 0) return
+    var next = root._prefetchQueue[0]
+    root._prefetchQueue = root._prefetchQueue.slice(1)
+    prefetchProc.command = [root.fetchImageHelper, next.src, next.outPath]
+    prefetchProc.running = true
+  }
+
+  Process {
+    id: prefetchProc
+    onExited: root.pumpPrefetchQueue()
+  }
+
+  // ---------- thumbnail cache pruning ----------
+
+  // Keeps ~/.cache/omarchy-nrkreviews/thumbs/ bounded: removes stale files
+  // older than 30 days (including any leftover .part.* files) and caps the
+  // cache at the 200 most recently modified thumbnails.
+  function pruneThumbCache() {
+    if (cachePruneProc.running) return
+    cachePruneProc.command = [
+      "bash", "-c",
+      "dir=\"$1\"; [[ -d \"$dir\" ]] || exit 0; "
+        + "find \"$dir\" -maxdepth 1 -type f -name '*.part*' -mmin +60 -delete 2>/dev/null || true; "
+        + "find \"$dir\" -maxdepth 1 -type f -name '*.jpg' -mtime +30 -delete 2>/dev/null || true; "
+        + "count=0; "
+        + "while IFS= read -r -d '' entry; do "
+        + "  count=$((count + 1)); "
+        + "  (( count > 200 )) && rm -f -- \"${entry#* }\"; "
+        + "done < <(find \"$dir\" -maxdepth 1 -type f -name '*.jpg' -printf '%T@ %p\\0' 2>/dev/null | sort -z -rn)",
+      "nrkreviews-cache-prune",
+      root.thumbCacheDir
+    ]
+    cachePruneProc.running = true
+  }
+
+  Process {
+    id: cachePruneProc
+  }
+
+  Timer {
+    id: cachePruneStartup
+    interval: 10000
+    running: true
+    onTriggered: root.pruneThumbCache()
+  }
+
+  Timer {
+    id: cachePruneDaily
+    interval: 24 * 60 * 60 * 1000
+    running: true
+    repeat: true
+    onTriggered: root.pruneThumbCache()
   }
 
   // ---------- background polling ----------
@@ -248,24 +483,44 @@ Item {
           var data = JSON.parse(String(text || ""))
           var plugs = ((data && data.plugs) || []).filter(function(p) { return p && p.url && p.title })
           if (plugs.length === 0) return
-          if (root.lastSeenUrl === "") {
-            // First check ever (or a missing/corrupt state file) — seed
-            // silently instead of flagging every existing review as "new".
-            root.markSeen(plugs[0].url)
+          // Seed or merge into the stale-while-revalidate cache so opening the
+          // panel immediately reflects newly polled reviews.
+          var pollCursor = (data && typeof data.cursor === "string") ? data.cursor : ""
+          root.mergePolledIntoCache(plugs, pollCursor, !!(data && data.hasNextPage && pollCursor))
+          var plugUrls = plugs.map(function(p) { return String(p.url) })
+          if (root.lastSeenUrl === "" && root.seenUrls.length === 0) {
+            root.markSeen(plugUrls[0], plugUrls)
+            if (root.prefetchThumbnailsEnabled) root.enqueueThumbnailPrefetch(plugs)
             return
           }
           var idx = -1
           for (var i = 0; i < plugs.length; i++) {
-            if (plugs[i].url === root.lastSeenUrl) { idx = i; break }
+            var u = String(plugs[i].url)
+            if (u === root.lastSeenUrl || root.seenUrls.indexOf(u) >= 0) {
+              idx = i
+              break
+            }
           }
-          if (idx === 0) return // newest is still what we've already seen
-          // idx < 0 means lastSeenUrl fell outside this small window — at
-          // least `plugs.length` are new, but the exact count is unknown.
-          var newItems = idx > 0 ? plugs.slice(0, idx) : plugs
-          root.hasUnseen = true
-          root.lastSeenUrl = plugs[0].url
-          root.persistSettings()
-          root.notifyNewReviews(newItems, idx < 0)
+          if (idx === 0) {
+            if (root.lastSeenUrl !== plugUrls[0]) root.markSeen(plugUrls[0], plugUrls)
+            return
+          }
+          if (root.openPanelCount > 0) {
+            root.markSeen(plugUrls[0], plugUrls)
+            return
+          }
+          var rawNewItems = idx > 0 ? plugs.slice(0, idx) : plugs
+          var matchingItems = rawNewItems.filter(function(item) { return root.itemMatchesNotifyCategories(item) })
+          root.lastSeenUrl = plugUrls[0]
+          root.seenUrls = plugUrls.slice(0, root.pollCount)
+          if (matchingItems.length > 0) {
+            root.hasUnseen = true
+            root.persistSettings()
+            root.notifyNewReviews(matchingItems, idx < 0 && root.notifyCategories.length === 0)
+          } else {
+            root.persistSettings()
+          }
+          if (root.prefetchThumbnailsEnabled) root.enqueueThumbnailPrefetch(rawNewItems)
         } catch (e) {
           // Transient — the next scheduled poll will retry.
         }
@@ -273,15 +528,6 @@ Item {
     }
   }
 
-  // Independent of any bar-widget instance/popup — this is the whole
-  // reason background work moved into a service: a Timer on a per-monitor
-  // bar-widget runs once per monitor, doubling API calls (and once briefly
-  // doubling notifications, before this refactor). Gated on settingsLoaded
-  // (not just backgroundRefreshEnabled) so it can never fire once on the
-  // default-true value before a persisted "off" has had a chance to load;
-  // re-enabling the toggle re-triggers an immediate poll too, since
-  // `running` flips false→true again and triggeredOnStart fires on every
-  // start, not just the first one.
   Timer {
     id: pollTimer
     interval: root.refreshIntervalMinutes * 60 * 1000
@@ -291,16 +537,17 @@ Item {
     onTriggered: root.startPoll()
   }
 
-  // A plain repeating Timer's countdown is paused by system suspend
-  // rather than "catching up" on wake — it just resumes counting down
-  // whatever was left when suspend began, so after a long sleep the next
-  // scheduled poll can land well after the user is back (confirmed: this
-  // is the same "countdown frozen by suspend fires late on resume"
-  // behavior the shell's own lock/Service.qml works around for its idle
-  // timer). Watching logind's PrepareForSleep signal directly fires a
-  // poll right on resume instead of waiting that out — same technique,
-  // and same `dbus-monitor` dependency, as Omarchy's own first-party
-  // sleep-lock feature (see /usr/share/omarchy/bin/omarchy-system-sleep-monitor).
+  // Brief settle delay after PrepareForSleep(false) so Wi-Fi/DHCP/DNS has
+  // time to come back up before polling.
+  Timer {
+    id: resumePollDelay
+    interval: 5000
+    onTriggered: {
+      if (root.settingsLoaded && root.backgroundRefreshEnabled)
+        pollTimer.restart()
+    }
+  }
+
   Process {
     id: resumeWatcher
     running: false
@@ -308,21 +555,12 @@ Item {
       "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"]
     stdout: SplitParser {
       onRead: function(line) {
-        // dbus-monitor prints the signal header, then each argument on its
-        // own line — "boolean true" means about to sleep, "boolean false"
-        // is the resume edge.
         if (String(line).indexOf("boolean false") >= 0) {
-          pollTimer.restart()
-          root.startPoll()
+          resumePollDelay.restart()
         }
       }
     }
-    // dbus-monitor runs indefinitely and is never expected to exit on its
-    // own; if it does (crashed, binary missing, a bus hiccup), don't spin
-    // tightly — same restart-after-a-beat pattern as the shell's own
-    // plugin-directory inotifywait watcher (services/PluginRegistry.qml's
-    // localPluginWatcher).
-    onExited: resumeWatcherRestart.restart()
+    onExited: if (root.backgroundRefreshEnabled) resumeWatcherRestart.restart()
   }
 
   Timer {
@@ -337,6 +575,19 @@ Item {
   }
 
   function stopResumeWatcher() {
+    resumePollDelay.stop()
+    resumeWatcherRestart.stop()
     resumeWatcher.running = false
+  }
+
+  Component.onDestruction: {
+    resumePollDelay.stop()
+    resumeWatcherRestart.stop()
+    cachePruneStartup.stop()
+    cachePruneDaily.stop()
+    resumeWatcher.running = false
+    pollProc.running = false
+    prefetchProc.running = false
+    cachePruneProc.running = false
   }
 }

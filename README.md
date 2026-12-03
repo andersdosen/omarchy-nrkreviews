@@ -9,17 +9,21 @@ the site itself.
 
 | Action | Effect |
 |---|---|
-| Left click a review | Open it on nrk.no in your browser |
-| Right click a review | Copy its URL to the clipboard |
+| Left click / <kbd>Enter</kbd> | Open the review on nrk.no (or activate "Load more") |
+| Right click / <kbd>Space</kbd> | Copy the review's URL to the clipboard (or activate "Load more") |
+| <kbd>↑</kbd> / <kbd>↓</kbd> or <kbd>k</kbd> / <kbd>j</kbd> | Navigate reviews and the "Load more" button |
 | Category dropdown | Filter to one of NRK's review categories |
-| Minimum-score slider | Hide reviews below the picked score |
+| Minimum-score slider / <kbd>1</kbd>–<kbd>6</kbd> / <kbd>←</kbd> <kbd>→</kbd> (<kbd>h</kbd> <kbd>l</kbd>) | Hide reviews below the picked score |
 | "Load more" | Fetch the next page of reviews |
+| ↻ (top right) / <kbd>r</kbd> | Refresh the current list |
 | ↗ (top right) | Open nrk.no/anmeldelser directly in your browser |
 | ⚙ (top right) | Swap the list for the settings view |
+| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | Switch to the next / previous bar panel |
 | <kbd>Esc</kbd> | Close the panel |
 
-The settings view holds a language override, background-refresh
-controls, and a link to this plugin's GitHub page.
+The settings view holds a language override, background-refresh interval,
+notification toggle and category filter, background thumbnail prefetching,
+and a link to this plugin's GitHub page.
 
 ## Install
 
@@ -48,17 +52,15 @@ page(s) you've already loaded, and hides itself under "Top lists" and
 
 ## Language
 
-By default ("System" in the settings view), the UI follows your system
-language automatically (via `Qt.locale()`), falling back to Norwegian
-Bokmål (`nb`) rather than English, since NRK is a Norwegian broadcaster
-and most of the reviewed content is itself in Norwegian. English (`en`),
+By default ("System" in the settings view), the UI follows Omarchy's
+selected language live (via `Commons.Translations`), falling back to the
+base language (e.g. `es-ES` → `es`) and then English (`en`). Shipped
+catalogs live under [`i18n/`](i18n/) for Norwegian (`no`), English (`en`),
 Swedish (`sv`), German (`de`), Danish (`da`), Finnish (`fi`), Spanish
-(`es`), and Italian (`it`) are the translations on top of that; any
-string not yet translated in your language falls back to `nb`. To add a
-language, add a `languages.<code>` entry to [`Strings.js`](Strings.js)
-with the same keys as `nb`, and a matching entry in `languageNames` so
-it shows up in the picker — see the comments at the top of that file.
-Pull requests adding new languages are welcome.
+(`es`), and Italian (`it`). To add a language, add a matching
+`i18n/<code>.json` catalog with the same keys as [`i18n/en.json`](i18n/en.json)
+and register its native name in [`Catalog.qml`](Catalog.qml) so it shows
+up in the picker. Pull requests adding new languages are welcome.
 
 The settings view's "Language" dropdown overrides system-language
 detection with a specific choice instead — Norwegian first, then
@@ -85,8 +87,9 @@ restart needed. Same panel, three themes:
 A background check (on by default, every 20 minutes — configurable in
 settings) marks the bar icon with a small dot when a new review is
 published, and sends a desktop notification naming it unless you've
-turned that off. Clicking the notification opens the review; opening
-the panel clears the dot.
+turned that off. You can optionally restrict the badge and notifications
+to specific review categories in settings. Clicking a single-review
+notification opens the review; opening the panel clears the dot.
 
 ## Data & privacy
 
@@ -95,7 +98,10 @@ the panel clears the dot.
 - Thumbnails load from NRK's own image CDN (`bilder.nrk.no`), resized to a
   small size, and are cached to disk under
   `$XDG_CACHE_HOME/omarchy-nrkreviews/thumbs/` (`~/.cache/...` if unset)
-  so browsing the same list twice doesn't re-fetch them.
+  so browsing the same list twice doesn't re-fetch them. Old thumbnails
+  are pruned automatically (older than 30 days or beyond the 200 most
+  recent files). When background refresh is enabled, thumbnails for newly
+  polled reviews are prefetched by default (configurable in settings).
 - Opening a review uses your default browser (`omarchy-launch-browser`);
   copying a link uses `wl-copy`; new-review notifications use
   `omarchy-notification-send`.
