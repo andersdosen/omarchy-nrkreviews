@@ -80,12 +80,18 @@ Item {
 
   // Persisted across shell restarts under ~/.local/state/omarchy/settings/,
   // NOT under the plugin's own directory (which is watched by inotify).
+  // User preferences (nrkreviews.json) and feed seen-state
+  // (nrkreviews-history.json) are stored separately so feed data can never
+  // bloat or block preference saves (such as turning off background refresh).
+  readonly property int maxSeenUrlLength: 1024
   property string lastSeenUrl: ""
   property var seenUrls: []
   property bool settingsLoaded: false
+  property bool historyLoaded: false
   property bool hasUnseen: false
   property int openPanelCount: 0
   readonly property string settingsPath: Quickshell.env("HOME") + "/.local/state/omarchy/settings/nrkreviews.json"
+  readonly property string historyPath: Quickshell.env("HOME") + "/.local/state/omarchy/settings/nrkreviews-history.json"
   readonly property string _atomicWritePy:
     "import os, sys, tempfile\n"
     + "MAX_BYTES = 65536\n"
@@ -116,6 +122,13 @@ Item {
   property string _inFlightJson: ""
   property var _queuedSettings: null
   property bool _flushScheduled: false
+  property bool _historyFromSeparateFile: false
+  property var _legacyHistory: null
+  property string _lastSavedHistoryJson: ""
+  property var _inFlightHistory: null
+  property string _inFlightHistoryJson: ""
+  property var _queuedHistory: null
+  property bool _historyFlushScheduled: false
   property string settingsErrorKey: ""
   signal settingsSaveFailed()
 
@@ -136,25 +149,46 @@ Item {
   // Catalog.qml.
   property string languageOverride: ""
 
+  function sanitizeLanguageOverride(code) {
+    var s = String(code || "").trim().toLowerCase()
+    if (s === "no") s = "nb"
+    return (s && Object.prototype.hasOwnProperty.call(catalog.languageNames, s)) ? s : ""
+  }
+
+  function sanitizeSeenUrl(url) {
+    var s = String(url || "").trim()
+    if (!s || s.length > root.maxSeenUrlLength) return ""
+    if (/[\x00-\x1f\x7f-\x9f]/.test(s)) return ""
+    return s
+  }
+
+  function sanitizeSeenUrls(rawList, primaryUrl) {
+    var out = []
+    var primary = root.sanitizeSeenUrl(primaryUrl)
+    if (primary) out.push(primary)
+    if (Array.isArray(rawList)) {
+      for (var i = 0; i < rawList.length && out.length < root.pollCount; i++) {
+        var u = root.sanitizeSeenUrl(rawList[i])
+        if (u && out.indexOf(u) < 0) out.push(u)
+      }
+    }
+    return out
+  }
+
   function cloneSettingsSnapshot(snap) {
     return {
-      lastSeenUrl: snap.lastSeenUrl,
-      seenUrls: Array.isArray(snap.seenUrls) ? snap.seenUrls.slice() : [],
-      hasUnseen: snap.hasUnseen,
-      backgroundRefreshEnabled: snap.backgroundRefreshEnabled,
-      refreshIntervalMinutes: snap.refreshIntervalMinutes,
-      notificationsEnabled: snap.notificationsEnabled,
-      notifyCategories: Array.isArray(snap.notifyCategories) ? snap.notifyCategories.slice() : [],
-      prefetchThumbnailsEnabled: snap.prefetchThumbnailsEnabled,
-      languageOverride: snap.languageOverride
+      backgroundRefreshEnabled: !!snap.backgroundRefreshEnabled,
+      refreshIntervalMinutes: root.refreshIntervalOptions.indexOf(snap.refreshIntervalMinutes) >= 0
+        ? snap.refreshIntervalMinutes : 20,
+      notificationsEnabled: !!snap.notificationsEnabled,
+      notifyCategories: root.sanitizeNotifyCategories(snap.notifyCategories),
+      prefetchThumbnailsEnabled: !!snap.prefetchThumbnailsEnabled,
+      languageOverride: root.sanitizeLanguageOverride(snap.languageOverride)
     }
   }
 
   function currentSettingsSnapshot() {
     return root.cloneSettingsSnapshot({
-      lastSeenUrl: root.lastSeenUrl,
-      seenUrls: root.seenUrls,
-      hasUnseen: root.hasUnseen,
       backgroundRefreshEnabled: root.backgroundRefreshEnabled,
       refreshIntervalMinutes: root.refreshIntervalMinutes,
       notificationsEnabled: root.notificationsEnabled,
@@ -170,9 +204,6 @@ Item {
 
   function applySettingsSnapshot(snap, allowPrefetchKickoff) {
     var prevPrefetch = root.prefetchThumbnailsEnabled
-    root.lastSeenUrl = snap.lastSeenUrl
-    root.seenUrls = snap.seenUrls
-    root.hasUnseen = snap.hasUnseen
     root.backgroundRefreshEnabled = snap.backgroundRefreshEnabled
     root.refreshIntervalMinutes = snap.refreshIntervalMinutes
     root.notificationsEnabled = snap.notificationsEnabled
@@ -194,9 +225,6 @@ Item {
   function applyFailClosedDefaults() {
     root._lastSavedJson = ""
     root._queuedSettings = null
-    root.lastSeenUrl = ""
-    root.seenUrls = []
-    root.hasUnseen = false
     root.backgroundRefreshEnabled = false
     root.refreshIntervalMinutes = 20
     root.notificationsEnabled = true
@@ -211,9 +239,6 @@ Item {
   function applyFirstRunDefaults() {
     root._lastSavedJson = ""
     root._queuedSettings = null
-    root.lastSeenUrl = ""
-    root.seenUrls = []
-    root.hasUnseen = false
     root.backgroundRefreshEnabled = true
     root.refreshIntervalMinutes = 20
     root.notificationsEnabled = true
@@ -223,6 +248,13 @@ Item {
     root.settingsErrorKey = ""
     root.settingsLoaded = true
     root.startResumeWatcher()
+  }
+
+  function applyHistorySnapshot(snap) {
+    var seen = root.sanitizeSeenUrls(snap ? snap.seenUrls : [], snap ? snap.lastSeenUrl : "")
+    root.lastSeenUrl = seen.length > 0 ? seen[0] : ""
+    root.seenUrls = seen
+    root.hasUnseen = !!(snap && snap.hasUnseen)
   }
 
   readonly property var categoryTypesMap: ({
@@ -279,20 +311,22 @@ Item {
         var data = JSON.parse(raw)
         if (!data || typeof data !== "object" || Array.isArray(data))
           throw new Error("invalid settings object")
-        var lastUrl = (typeof data.lastSeenUrl === "string") ? data.lastSeenUrl : ""
-        var seen = Array.isArray(data.seenUrls)
-          ? data.seenUrls
-              .filter(function(u) { return typeof u === "string" && u.length > 0 })
-              .slice(0, root.pollCount)
-          : (lastUrl ? [lastUrl] : [])
+        if (!root._historyFromSeparateFile
+            && (typeof data.lastSeenUrl === "string" || Array.isArray(data.seenUrls) || typeof data.hasUnseen === "boolean")) {
+          var legacySeen = root.sanitizeSeenUrls(data.seenUrls, data.lastSeenUrl)
+          root._legacyHistory = {
+            lastSeenUrl: legacySeen.length > 0 ? legacySeen[0] : "",
+            seenUrls: legacySeen,
+            hasUnseen: typeof data.hasUnseen === "boolean" ? data.hasUnseen : false
+          }
+          if (root.historyLoaded && root.lastSeenUrl === "" && root.seenUrls.length === 0)
+            root.applyHistorySnapshot(root._legacyHistory)
+        }
         if (!root._inFlightSettings) root._queuedSettings = null
         root._lastSavedJson = raw
         root.settingsErrorKey = ""
         root.settingsLoaded = true
         root.applySettingsSnapshot({
-          lastSeenUrl: lastUrl,
-          seenUrls: seen,
-          hasUnseen: typeof data.hasUnseen === "boolean" ? data.hasUnseen : false,
           backgroundRefreshEnabled: typeof data.backgroundRefreshEnabled === "boolean"
             ? data.backgroundRefreshEnabled : true,
           refreshIntervalMinutes: root.refreshIntervalOptions.indexOf(data.refreshIntervalMinutes) >= 0
@@ -302,7 +336,7 @@ Item {
           notifyCategories: root.sanitizeNotifyCategories(data.notifyCategories),
           prefetchThumbnailsEnabled: typeof data.prefetchThumbnailsEnabled === "boolean"
             ? data.prefetchThumbnailsEnabled : true,
-          languageOverride: typeof data.languageOverride === "string" ? data.languageOverride : ""
+          languageOverride: root.sanitizeLanguageOverride(data.languageOverride)
         }, false)
       } catch (e) {
         // Corrupt or unreadable preference file: fail closed so background
@@ -320,6 +354,42 @@ Item {
       }
     }
     onFileChanged: if (!root._inFlightSettings && !root._flushScheduled) reload()
+  }
+
+  FileView {
+    id: historyFile
+    path: root.historyPath
+    watchChanges: true
+    printErrors: false
+    onLoaded: {
+      var raw = String(text() || "")
+      if (root.historyLoaded
+          && (raw === root._lastSavedHistoryJson || (root._inFlightHistoryJson !== "" && raw === root._inFlightHistoryJson)))
+        return
+      try {
+        var data = JSON.parse(raw)
+        if (!data || typeof data !== "object" || Array.isArray(data))
+          throw new Error("invalid history object")
+        root._historyFromSeparateFile = true
+        root._lastSavedHistoryJson = raw
+        root.historyLoaded = true
+        root.applyHistorySnapshot(data)
+      } catch (e) {
+        root._lastSavedHistoryJson = ""
+        root.historyLoaded = true
+        root.applyHistorySnapshot(null)
+      }
+    }
+    onLoadFailed: function(error) {
+      root._lastSavedHistoryJson = ""
+      root.historyLoaded = true
+      if (error === FileViewError.FileNotFound && root._legacyHistory) {
+        root.applyHistorySnapshot(root._legacyHistory)
+      } else {
+        root.applyHistorySnapshot(null)
+      }
+    }
+    onFileChanged: if (!root._inFlightHistory && !root._historyFlushScheduled) reload()
   }
 
   Process {
@@ -355,12 +425,45 @@ Item {
     }
   }
 
+  Process {
+    id: saveHistoryProc
+    property string _stdinPayload: ""
+    stdinEnabled: true
+    onStarted: {
+      var text = _stdinPayload
+      _stdinPayload = ""
+      write(text + "\n")
+    }
+    onExited: function(exitCode) {
+      _stdinPayload = ""
+      var committedJson = root._inFlightHistoryJson
+      root._inFlightHistory = null
+      root._inFlightHistoryJson = ""
+      if (exitCode === 0 && committedJson !== "") {
+        root._lastSavedHistoryJson = committedJson
+        root._historyFromSeparateFile = true
+        if (root._queuedHistory && !root._historyFlushScheduled) {
+          root._historyFlushScheduled = true
+          Qt.callLater(root._drainHistoryQueue)
+        }
+      } else {
+        root._queuedHistory = null
+      }
+    }
+  }
+
   // FileView's implicit first read can race component construction and
   // never fire onLoaded/onLoadFailed — self-correct with one bounded retry.
   Timer {
     interval: 1200
     running: !root.settingsLoaded
     onTriggered: if (!root.settingsLoaded) settingsFile.reload()
+  }
+
+  Timer {
+    interval: 1200
+    running: !root.historyLoaded
+    onTriggered: if (!root.historyLoaded) historyFile.reload()
   }
 
   function _drainSettingsQueue() {
@@ -375,9 +478,6 @@ Item {
     if (!root.settingsLoaded) return false
     var frozen = root.cloneSettingsSnapshot(snap)
     var payload = JSON.stringify({
-      lastSeenUrl: frozen.lastSeenUrl,
-      seenUrls: frozen.seenUrls,
-      hasUnseen: frozen.hasUnseen,
       backgroundRefreshEnabled: frozen.backgroundRefreshEnabled,
       refreshIntervalMinutes: frozen.refreshIntervalMinutes,
       notificationsEnabled: frozen.notificationsEnabled,
@@ -407,13 +507,45 @@ Item {
     return root._startSettingsWrite(snap)
   }
 
-  function persistSettings() {
-    if (root.settingsErrorKey === "settingsLoadFailed") return
-    var next = root.cloneSettingsSnapshot(root.latestDesiredSettings())
-    next.lastSeenUrl = root.lastSeenUrl
-    next.seenUrls = Array.isArray(root.seenUrls) ? root.seenUrls.slice() : []
-    next.hasUnseen = root.hasUnseen
-    root.enqueueSettingsSnapshot(next)
+  function _drainHistoryQueue() {
+    root._historyFlushScheduled = false
+    if (!root.historyLoaded || root._inFlightHistory || !root._queuedHistory) return
+    var next = root._queuedHistory
+    root._queuedHistory = null
+    root._startHistoryWrite(next)
+  }
+
+  function _startHistoryWrite(snap) {
+    if (!root.historyLoaded) return false
+    var seen = root.sanitizeSeenUrls(snap.seenUrls, snap.lastSeenUrl)
+    var frozen = {
+      lastSeenUrl: seen.length > 0 ? seen[0] : "",
+      seenUrls: seen,
+      hasUnseen: !!snap.hasUnseen
+    }
+    var payload = JSON.stringify(frozen)
+    if (root._lastSavedHistoryJson !== "" && payload === root._lastSavedHistoryJson)
+      return true
+    root._inFlightHistory = frozen
+    root._inFlightHistoryJson = payload
+    saveHistoryProc._stdinPayload = payload
+    saveHistoryProc.command = ["python3", "-c", root._atomicWritePy, root.historyPath]
+    saveHistoryProc.running = true
+    return true
+  }
+
+  function persistHistory() {
+    if (!root.historyLoaded) return
+    var snap = {
+      lastSeenUrl: root.lastSeenUrl,
+      seenUrls: root.seenUrls,
+      hasUnseen: root.hasUnseen
+    }
+    if (root._inFlightHistory || root._historyFlushScheduled) {
+      root._queuedHistory = snap
+      return
+    }
+    root._startHistoryWrite(snap)
   }
 
   function requestSettingsUpdate(patch) {
@@ -424,7 +556,7 @@ Item {
   }
 
   function setLanguageOverride(code) {
-    var next = String(code || "")
+    var next = root.sanitizeLanguageOverride(code)
     var cur = root.latestDesiredSettings().languageOverride
     if (next === cur) return
     root.requestSettingsUpdate({ languageOverride: next })
@@ -478,30 +610,21 @@ Item {
   // a single retracted/unpinned top item causing all remaining items to look
   // "new".
   function markSeen(url, recentUrls) {
-    var urls = []
-    if (Array.isArray(recentUrls)) {
-      for (var i = 0; i < recentUrls.length && urls.length < root.pollCount; i++) {
-        var u = String(recentUrls[i] || "")
-        if (u && urls.indexOf(u) < 0) urls.push(u)
-      }
-    }
-    var primary = String(url || "")
-    if (primary && urls.indexOf(primary) < 0) urls.unshift(primary)
+    var urls = root.sanitizeSeenUrls(recentUrls, url)
     if (urls.length === 0) return
-    urls = urls.slice(0, root.pollCount)
     var changed = root.lastSeenUrl !== urls[0]
       || root.hasUnseen !== false
       || JSON.stringify(root.seenUrls) !== JSON.stringify(urls)
     root.lastSeenUrl = urls[0]
     root.seenUrls = urls
     root.hasUnseen = false
-    if (changed) root.persistSettings()
+    if (changed) root.persistHistory()
   }
 
   function clearUnseen() {
     if (!root.hasUnseen) return
     root.hasUnseen = false
-    root.persistSettings()
+    root.persistHistory()
   }
 
   function isTrustedReviewUrl(url) {
@@ -678,7 +801,7 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (!root.settingsLoaded || !root.backgroundRefreshEnabled) return
+        if (!root.settingsLoaded || !root.historyLoaded || !root.backgroundRefreshEnabled) return
         try {
           var data = JSON.parse(String(text || ""))
           var plugs = ((data && data.plugs) || []).filter(function(p) { return p && p.url && p.title })
@@ -687,7 +810,8 @@ Item {
           // panel immediately reflects newly polled reviews.
           var pollCursor = (data && typeof data.cursor === "string") ? data.cursor : ""
           root.mergePolledIntoCache(plugs, pollCursor, !!(data && data.hasNextPage && pollCursor))
-          var plugUrls = plugs.map(function(p) { return String(p.url) })
+          var plugUrls = root.sanitizeSeenUrls(plugs.map(function(p) { return String(p.url) }), "")
+          if (plugUrls.length === 0) return
           if (root.lastSeenUrl === "" && root.seenUrls.length === 0) {
             root.markSeen(plugUrls[0], plugUrls)
             if (root.prefetchThumbnailsEnabled) root.enqueueThumbnailPrefetch(plugs)
@@ -695,8 +819,8 @@ Item {
           }
           var idx = -1
           for (var i = 0; i < plugs.length; i++) {
-            var u = String(plugs[i].url)
-            if (u === root.lastSeenUrl || root.seenUrls.indexOf(u) >= 0) {
+            var u = root.sanitizeSeenUrl(plugs[i].url)
+            if (u && (u === root.lastSeenUrl || root.seenUrls.indexOf(u) >= 0)) {
               idx = i
               break
             }
@@ -712,13 +836,13 @@ Item {
           var rawNewItems = idx > 0 ? plugs.slice(0, idx) : plugs
           var matchingItems = rawNewItems.filter(function(item) { return root.itemMatchesNotifyCategories(item) })
           root.lastSeenUrl = plugUrls[0]
-          root.seenUrls = plugUrls.slice(0, root.pollCount)
+          root.seenUrls = plugUrls
           if (matchingItems.length > 0) {
             root.hasUnseen = true
-            root.persistSettings()
+            root.persistHistory()
             root.notifyNewReviews(matchingItems, idx < 0 && root.notifyCategories.length === 0)
           } else {
-            root.persistSettings()
+            root.persistHistory()
           }
           if (root.prefetchThumbnailsEnabled) root.enqueueThumbnailPrefetch(rawNewItems)
         } catch (e) {
@@ -731,7 +855,7 @@ Item {
   Timer {
     id: pollTimer
     interval: root.refreshIntervalMinutes * 60 * 1000
-    running: root.settingsLoaded && root.backgroundRefreshEnabled
+    running: root.settingsLoaded && root.historyLoaded && root.backgroundRefreshEnabled
     repeat: true
     triggeredOnStart: true
     onTriggered: root.startPoll()
@@ -743,7 +867,7 @@ Item {
     id: resumePollDelay
     interval: 5000
     onTriggered: {
-      if (root.settingsLoaded && root.backgroundRefreshEnabled)
+      if (root.settingsLoaded && root.historyLoaded && root.backgroundRefreshEnabled)
         pollTimer.restart()
     }
   }
