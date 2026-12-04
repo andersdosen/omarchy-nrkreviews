@@ -85,8 +85,10 @@ Item {
   property bool settingsLoaded: false
   property bool hasUnseen: false
   property int openPanelCount: 0
-  property string _lastWrittenJson: ""
-  property var _pendingSettings: null
+  property string _lastSavedJson: ""
+  property var _inFlightSettings: null
+  property string _inFlightJson: ""
+  property var _queuedSettings: null
   property string settingsErrorKey: ""
   signal settingsSaveFailed()
 
@@ -107,18 +109,36 @@ Item {
   // Catalog.qml.
   property string languageOverride: ""
 
-  function currentSettingsSnapshot() {
+  function cloneSettingsSnapshot(snap) {
     return {
+      lastSeenUrl: snap.lastSeenUrl,
+      seenUrls: Array.isArray(snap.seenUrls) ? snap.seenUrls.slice() : [],
+      hasUnseen: snap.hasUnseen,
+      backgroundRefreshEnabled: snap.backgroundRefreshEnabled,
+      refreshIntervalMinutes: snap.refreshIntervalMinutes,
+      notificationsEnabled: snap.notificationsEnabled,
+      notifyCategories: Array.isArray(snap.notifyCategories) ? snap.notifyCategories.slice() : [],
+      prefetchThumbnailsEnabled: snap.prefetchThumbnailsEnabled,
+      languageOverride: snap.languageOverride
+    }
+  }
+
+  function currentSettingsSnapshot() {
+    return root.cloneSettingsSnapshot({
       lastSeenUrl: root.lastSeenUrl,
-      seenUrls: Array.isArray(root.seenUrls) ? root.seenUrls.slice() : [],
+      seenUrls: root.seenUrls,
       hasUnseen: root.hasUnseen,
       backgroundRefreshEnabled: root.backgroundRefreshEnabled,
       refreshIntervalMinutes: root.refreshIntervalMinutes,
       notificationsEnabled: root.notificationsEnabled,
-      notifyCategories: Array.isArray(root.notifyCategories) ? root.notifyCategories.slice() : [],
+      notifyCategories: root.notifyCategories,
       prefetchThumbnailsEnabled: root.prefetchThumbnailsEnabled,
       languageOverride: root.languageOverride
-    }
+    })
+  }
+
+  function latestDesiredSettings() {
+    return root._queuedSettings || root._inFlightSettings || root.currentSettingsSnapshot()
   }
 
   function applySettingsSnapshot(snap, allowPrefetchKickoff) {
@@ -145,7 +165,7 @@ Item {
   }
 
   function applyFailClosedDefaults() {
-    root._pendingSettings = null
+    root._queuedSettings = null
     root.lastSeenUrl = ""
     root.seenUrls = []
     root.hasUnseen = false
@@ -161,7 +181,7 @@ Item {
   }
 
   function applyFirstRunDefaults() {
-    root._pendingSettings = null
+    root._queuedSettings = null
     root.lastSeenUrl = ""
     root.seenUrls = []
     root.hasUnseen = false
@@ -221,7 +241,8 @@ Item {
     printErrors: false
     onLoaded: {
       var raw = String(text() || "")
-      if (root.settingsLoaded && raw === root._lastWrittenJson) return
+      if (root.settingsLoaded && (raw === root._lastSavedJson || (root._inFlightJson !== "" && raw === root._inFlightJson)))
+        return
       try {
         var data = JSON.parse(raw)
         if (!data || typeof data !== "object" || Array.isArray(data))
@@ -232,7 +253,8 @@ Item {
               .filter(function(u) { return typeof u === "string" && u.length > 0 })
               .slice(0, root.pollCount)
           : (lastUrl ? [lastUrl] : [])
-        root._pendingSettings = null
+        if (!root._inFlightSettings) root._queuedSettings = null
+        root._lastSavedJson = raw
         root.settingsErrorKey = ""
         root.settingsLoaded = true
         root.applySettingsSnapshot({
@@ -266,24 +288,33 @@ Item {
       }
     }
     onSaved: {
-      if (root._pendingSettings) {
-        var committed = root._pendingSettings
-        root._pendingSettings = null
+      var committed = root._inFlightSettings
+      var committedJson = root._inFlightJson
+      root._inFlightSettings = null
+      root._inFlightJson = ""
+      if (committed) {
+        root._lastSavedJson = committedJson
         root.settingsErrorKey = ""
         root.applySettingsSnapshot(committed, true)
       } else {
         root.settingsErrorKey = ""
       }
+      if (root._queuedSettings) {
+        var next = root._queuedSettings
+        root._queuedSettings = null
+        root._startSettingsWrite(next)
+      }
     }
     onSaveFailed: function(error) {
       // Leave committed UI properties at their last persisted values so
       // switches never falsely claim a change was saved.
-      root._pendingSettings = null
-      root._lastWrittenJson = ""
+      root._inFlightSettings = null
+      root._inFlightJson = ""
+      root._queuedSettings = null
       root.settingsErrorKey = "settingsSaveFailed"
       root.settingsSaveFailed()
     }
-    onFileChanged: reload()
+    onFileChanged: if (!root._inFlightSettings) reload()
   }
 
   // FileView's implicit first read can race component construction and
@@ -294,92 +325,88 @@ Item {
     onTriggered: if (!root.settingsLoaded) settingsFile.reload()
   }
 
-  function writeSettingsSnapshot(snap) {
+  function _startSettingsWrite(snap) {
     if (!root.settingsLoaded) return false
+    var frozen = root.cloneSettingsSnapshot(snap)
     var payload = JSON.stringify({
-      lastSeenUrl: snap.lastSeenUrl,
-      seenUrls: snap.seenUrls,
-      hasUnseen: snap.hasUnseen,
-      backgroundRefreshEnabled: snap.backgroundRefreshEnabled,
-      refreshIntervalMinutes: snap.refreshIntervalMinutes,
-      notificationsEnabled: snap.notificationsEnabled,
-      notifyCategories: snap.notifyCategories,
-      prefetchThumbnailsEnabled: snap.prefetchThumbnailsEnabled,
-      languageOverride: snap.languageOverride
+      lastSeenUrl: frozen.lastSeenUrl,
+      seenUrls: frozen.seenUrls,
+      hasUnseen: frozen.hasUnseen,
+      backgroundRefreshEnabled: frozen.backgroundRefreshEnabled,
+      refreshIntervalMinutes: frozen.refreshIntervalMinutes,
+      notificationsEnabled: frozen.notificationsEnabled,
+      notifyCategories: frozen.notifyCategories,
+      prefetchThumbnailsEnabled: frozen.prefetchThumbnailsEnabled,
+      languageOverride: frozen.languageOverride
     })
-    root._lastWrittenJson = payload
+    root._inFlightSettings = frozen
+    root._inFlightJson = payload
     settingsFile.setText(payload)
     return true
   }
 
-  function persistSettings() {
-    if (root._pendingSettings) {
-      root._pendingSettings.lastSeenUrl = root.lastSeenUrl
-      root._pendingSettings.seenUrls = Array.isArray(root.seenUrls) ? root.seenUrls.slice() : []
-      root._pendingSettings.hasUnseen = root.hasUnseen
-      root.writeSettingsSnapshot(root._pendingSettings)
-      return
+  function enqueueSettingsSnapshot(snap) {
+    if (!root.settingsLoaded) return false
+    if (root._inFlightSettings) {
+      root._queuedSettings = root.cloneSettingsSnapshot(snap)
+      return true
     }
-    root.writeSettingsSnapshot(root.currentSettingsSnapshot())
+    return root._startSettingsWrite(snap)
+  }
+
+  function persistSettings() {
+    var next = root.cloneSettingsSnapshot(root.latestDesiredSettings())
+    next.lastSeenUrl = root.lastSeenUrl
+    next.seenUrls = Array.isArray(root.seenUrls) ? root.seenUrls.slice() : []
+    next.hasUnseen = root.hasUnseen
+    root.enqueueSettingsSnapshot(next)
   }
 
   function requestSettingsUpdate(patch) {
     if (!root.settingsLoaded) return
-    var base = root._pendingSettings ? root._pendingSettings : root.currentSettingsSnapshot()
-    var next = {
-      lastSeenUrl: base.lastSeenUrl,
-      seenUrls: base.seenUrls.slice(),
-      hasUnseen: base.hasUnseen,
-      backgroundRefreshEnabled: base.backgroundRefreshEnabled,
-      refreshIntervalMinutes: base.refreshIntervalMinutes,
-      notificationsEnabled: base.notificationsEnabled,
-      notifyCategories: base.notifyCategories.slice(),
-      prefetchThumbnailsEnabled: base.prefetchThumbnailsEnabled,
-      languageOverride: base.languageOverride
-    }
+    var next = root.cloneSettingsSnapshot(root.latestDesiredSettings())
     for (var k in patch) next[k] = patch[k]
-    root._pendingSettings = next
-    root.writeSettingsSnapshot(next)
+    root.enqueueSettingsSnapshot(next)
   }
 
   function setLanguageOverride(code) {
     var next = String(code || "")
-    var cur = root._pendingSettings ? root._pendingSettings.languageOverride : root.languageOverride
+    var cur = root.latestDesiredSettings().languageOverride
     if (next === cur) return
     root.requestSettingsUpdate({ languageOverride: next })
   }
 
   function setBackgroundRefreshEnabled(enabled) {
     var next = !!enabled
-    var cur = root._pendingSettings ? root._pendingSettings.backgroundRefreshEnabled : root.backgroundRefreshEnabled
+    var cur = root.latestDesiredSettings().backgroundRefreshEnabled
     if (next === cur) return
     root.requestSettingsUpdate({ backgroundRefreshEnabled: next })
   }
 
   function setRefreshIntervalMinutes(minutes) {
     if (root.refreshIntervalOptions.indexOf(minutes) < 0) return
-    var cur = root._pendingSettings ? root._pendingSettings.refreshIntervalMinutes : root.refreshIntervalMinutes
+    var cur = root.latestDesiredSettings().refreshIntervalMinutes
     if (minutes === cur) return
     root.requestSettingsUpdate({ refreshIntervalMinutes: minutes })
   }
 
   function setNotificationsEnabled(enabled) {
     var next = !!enabled
-    var cur = root._pendingSettings ? root._pendingSettings.notificationsEnabled : root.notificationsEnabled
+    var cur = root.latestDesiredSettings().notificationsEnabled
     if (next === cur) return
     root.requestSettingsUpdate({ notificationsEnabled: next })
   }
 
   function setNotifyCategories(categories) {
     var next = root.sanitizeNotifyCategories(categories)
-    var cur = root._pendingSettings ? root._pendingSettings.notifyCategories : root.notifyCategories
+    var cur = root.latestDesiredSettings().notifyCategories
     if (JSON.stringify(next) === JSON.stringify(cur)) return
     root.requestSettingsUpdate({ notifyCategories: next })
   }
 
   function setPrefetchThumbnailsEnabled(enabled) {
     var next = !!enabled
-    var cur = root._pendingSettings ? root._pendingSettings.prefetchThumbnailsEnabled : root.prefetchThumbnailsEnabled
+    var cur = root.latestDesiredSettings().prefetchThumbnailsEnabled
     if (next === cur) return
     root.requestSettingsUpdate({ prefetchThumbnailsEnabled: next })
   }
