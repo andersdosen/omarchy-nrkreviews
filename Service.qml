@@ -92,6 +92,13 @@ Item {
   property int openPanelCount: 0
   readonly property string settingsPath: Quickshell.env("HOME") + "/.local/state/omarchy/settings/nrkreviews.json"
   readonly property string historyPath: Quickshell.env("HOME") + "/.local/state/omarchy/settings/nrkreviews-history.json"
+  readonly property string _checkAbsentPy:
+    "import errno, os, sys\n"
+    + "try:\n"
+    + "    os.lstat(sys.argv[1])\n"
+    + "    sys.exit(2)\n"
+    + "except OSError as e:\n"
+    + "    sys.exit(0 if e.errno == errno.ENOENT else 1)\n"
   readonly property string _atomicWritePy:
     "import os, sys, tempfile\n"
     + "MAX_BYTES = 65536\n"
@@ -303,6 +310,8 @@ Item {
     watchChanges: true
     printErrors: false
     onLoaded: {
+      verifySettingsAbsentProc._activeCheck = false
+      verifySettingsAbsentProc.running = false
       var raw = String(text() || "")
       if (root.settingsLoaded
           && (raw === root._lastSavedJson || (root._inFlightJson !== "" && raw === root._inFlightJson)))
@@ -346,14 +355,37 @@ Item {
     }
     onLoadFailed: function(error) {
       if (error === FileViewError.FileNotFound) {
-        root.applyFirstRunDefaults()
+        // FileView can report FileNotFound when a parent directory lacks
+        // search permission (EACCES). Confirm ENOENT via lstat before
+        // applying first-run defaults; keep background work off meanwhile.
+        if (!verifySettingsAbsentProc.running) {
+          verifySettingsAbsentProc._activeCheck = true
+          verifySettingsAbsentProc.command = ["python3", "-c", root._checkAbsentPy, root.settingsPath]
+          verifySettingsAbsentProc.running = true
+        }
       } else {
         // Real I/O or permission error: keep background requests off and
         // surface the failure in Settings.
+        verifySettingsAbsentProc._activeCheck = false
+        verifySettingsAbsentProc.running = false
         root.applyFailClosedDefaults()
       }
     }
     onFileChanged: if (!root._inFlightSettings && !root._flushScheduled) reload()
+  }
+
+  Process {
+    id: verifySettingsAbsentProc
+    property bool _activeCheck: false
+    onExited: function(exitCode) {
+      if (!_activeCheck) return
+      _activeCheck = false
+      if (exitCode === 0) {
+        root.applyFirstRunDefaults()
+      } else {
+        root.applyFailClosedDefaults()
+      }
+    }
   }
 
   FileView {
@@ -362,6 +394,8 @@ Item {
     watchChanges: true
     printErrors: false
     onLoaded: {
+      verifySettingsAbsentProc._activeCheck = false
+      verifySettingsAbsentProc.running = false
       var raw = String(text() || "")
       if (root.historyLoaded
           && (raw === root._lastSavedHistoryJson || (root._inFlightHistoryJson !== "" && raw === root._inFlightHistoryJson)))
@@ -456,8 +490,8 @@ Item {
   // never fire onLoaded/onLoadFailed — self-correct with one bounded retry.
   Timer {
     interval: 1200
-    running: !root.settingsLoaded
-    onTriggered: if (!root.settingsLoaded) settingsFile.reload()
+    running: !root.settingsLoaded && !verifySettingsAbsentProc.running
+    onTriggered: if (!root.settingsLoaded && !verifySettingsAbsentProc.running) settingsFile.reload()
   }
 
   Timer {
@@ -913,5 +947,7 @@ Item {
     pollProc.running = false
     prefetchProc.running = false
     cachePruneProc.running = false
+    verifySettingsAbsentProc._activeCheck = false
+    verifySettingsAbsentProc.running = false
   }
 }
