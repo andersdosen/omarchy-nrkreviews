@@ -9,6 +9,8 @@
 set -uo pipefail
 
 max_bytes=102400      # 100KiB: a 160w derivate runs a few KB, so this leaves ample headroom
+max_dim=1024          # max width or height in pixels
+max_pixels=524288     # 0.5 MP (~2 MiB RGBA) decoded canvas cap
 max_redirects=5
 per_request_timeout=8
 overall_timeout=15
@@ -20,9 +22,114 @@ usage() { echo "usage: $(basename "$0") <url> <output-path>" >&2; exit 2; }
 url=$1
 out=$2
 
-# Already cached from an earlier fetch — a given derivate's bytes don't
-# change, so there's nothing to revalidate.
-[[ -s "$out" ]] && exit 0
+# Verify actual image magic bytes and header dimensions without decoding pixels
+# into memory, blocking spoofed Content-Type payloads (e.g. SVG) and small-byte
+# decompression/pixel bombs before Qt's image decoder ever sees the file.
+validate_image_file() {
+  python3 - "$1" "$max_bytes" "$max_dim" "$max_pixels" <<'PY'
+import os, struct, sys
+
+path = sys.argv[1]
+max_bytes = int(sys.argv[2])
+max_dim = int(sys.argv[3])
+max_pixels = int(sys.argv[4])
+
+try:
+    st = os.stat(path)
+except OSError:
+    sys.exit(1)
+
+if st.st_size <= 0 or st.st_size > max_bytes:
+    sys.exit(1)
+
+with open(path, "rb") as f:
+    data = f.read(max_bytes + 1)
+
+if len(data) <= 0 or len(data) > max_bytes:
+    sys.exit(1)
+
+def parse_dimensions(buf):
+    n = len(buf)
+    # PNG
+    if n >= 24 and buf[:8] == b"\x89PNG\r\n\x1a\n" and buf[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", buf[16:24])
+        return "png", w, h
+    # GIF
+    if n >= 10 and buf[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", buf[6:10])
+        return "gif", w, h
+    # WebP
+    if n >= 30 and buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+        fourcc = buf[12:16]
+        if fourcc == b"VP8 " and buf[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", buf[26:30])
+            return "webp", w & 0x3FFF, h & 0x3FFF
+        if fourcc == b"VP8L" and buf[20] == 0x2F:
+            b0, b1, b2, b3 = buf[21:25]
+            w = 1 + (((b1 & 0x3F) << 8) | b0)
+            h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+            return "webp", w, h
+        if fourcc == b"VP8X":
+            w = 1 + int.from_bytes(buf[24:27], "little")
+            h = 1 + int.from_bytes(buf[27:30], "little")
+            return "webp", w, h
+        return None
+    # JPEG
+    if n >= 4 and buf[:2] == b"\xff\xd8":
+        i = 2
+        sof_markers = {
+            0xC0, 0xC1, 0xC2, 0xC3,
+            0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB,
+            0xCD, 0xCE, 0xCF,
+        }
+        while i < n:
+            while i < n and buf[i] != 0xFF:
+                i += 1
+            while i < n and buf[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = buf[i]
+            i += 1
+            if marker == 0xD9 or marker == 0xDA:
+                break
+            if marker == 0x01 or (0xD0 <= marker <= 0xD8):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", buf[i:i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in sof_markers:
+                if seg_len < 7:
+                    return None
+                h, w = struct.unpack(">HH", buf[i + 3:i + 7])
+                return "jpeg", w, h
+            i += seg_len
+        return None
+    return None
+
+parsed = parse_dimensions(data)
+if parsed is None:
+    sys.exit(1)
+
+fmt, w, h = parsed
+if w <= 0 or h <= 0 or w > max_dim or h > max_dim or (w * h) > max_pixels:
+    sys.exit(1)
+
+sys.exit(0)
+PY
+}
+
+# Already cached from an earlier fetch — verify format and dimensions before
+# trusting the cached file (evict and re-fetch if invalid or oversized).
+if [[ -s "$out" ]]; then
+  if validate_image_file "$out"; then
+    exit 0
+  fi
+  rm -f "$out"
+fi
 
 out_dir=$(dirname "$out")
 if ! mkdir -p "$out_dir"; then
@@ -94,7 +201,7 @@ while :; do
       ;;
     200)
       case "$content_type" in
-        image/jpeg*|image/png*|image/webp*|image/gif*|image/avif*) ;;
+        image/jpeg*|image/png*|image/webp*|image/gif*) ;;
         *)
           echo "fetch-image: unexpected content-type: $content_type" >&2
           exit 1
@@ -103,6 +210,10 @@ while :; do
       size=$(stat -c%s "$tmp" 2>/dev/null || wc -c <"$tmp")
       if (( size <= 0 || size > max_bytes )); then
         echo "fetch-image: unexpected response size: $size" >&2
+        exit 1
+      fi
+      if ! validate_image_file "$tmp"; then
+        echo "fetch-image: invalid image format or decoded dimensions exceed limit" >&2
         exit 1
       fi
       if ! mv "$tmp" "$out"; then
