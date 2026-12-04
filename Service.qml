@@ -182,7 +182,8 @@ Item {
       }
       root.settingsLoaded = true
       if (root.backgroundRefreshEnabled) root.startResumeWatcher()
-      else root.stopResumeWatcher()
+      else root.stopBackgroundWork()
+      if (!root.prefetchThumbnailsEnabled) root.stopThumbnailPrefetch()
     }
     onLoadFailed: {
       root.lastSeenUrl = ""
@@ -196,7 +197,7 @@ Item {
       root.languageOverride = ""
       root.settingsLoaded = true
       if (root.backgroundRefreshEnabled) root.startResumeWatcher()
-      else root.stopResumeWatcher()
+      else root.stopBackgroundWork()
     }
     onFileChanged: reload()
   }
@@ -239,7 +240,7 @@ Item {
     root.backgroundRefreshEnabled = next
     root.persistSettings()
     if (next) root.startResumeWatcher()
-    else root.stopResumeWatcher()
+    else root.stopBackgroundWork()
   }
 
   function setRefreshIntervalMinutes(minutes) {
@@ -269,9 +270,8 @@ Item {
     root.prefetchThumbnailsEnabled = next
     root.persistSettings()
     if (!next) {
-      root._prefetchQueue = []
-      prefetchProc.running = false
-    } else if (root.cachedAllResults.length > 0) {
+      root.stopThumbnailPrefetch()
+    } else if (root.backgroundRefreshEnabled && root.cachedAllResults.length > 0) {
       root.enqueueThumbnailPrefetch(root.cachedAllResults.slice(0, root.pollCount))
     }
   }
@@ -388,8 +388,19 @@ Item {
     return (m && /^[A-Za-z0-9_-]+$/.test(m[1])) ? m[1] : ""
   }
 
+  function stopThumbnailPrefetch() {
+    root._prefetchQueue = []
+    prefetchProc.running = false
+  }
+
+  function stopBackgroundWork() {
+    root.stopResumeWatcher()
+    pollProc.running = false
+    root.stopThumbnailPrefetch()
+  }
+
   function enqueueThumbnailPrefetch(items) {
-    if (!root.prefetchThumbnailsEnabled || !Array.isArray(items)) return
+    if (!root.backgroundRefreshEnabled || !root.prefetchThumbnailsEnabled || !Array.isArray(items)) return
     var queue = root._prefetchQueue.slice()
     for (var i = 0; i < items.length && queue.length < root.pollCount; i++) {
       var src = root.thumbSrcForItem(items[i])
@@ -407,7 +418,7 @@ Item {
   }
 
   function pumpPrefetchQueue() {
-    if (!root.prefetchThumbnailsEnabled || prefetchProc.running) return
+    if (!root.backgroundRefreshEnabled || !root.prefetchThumbnailsEnabled || prefetchProc.running) return
     if (!root._prefetchQueue || root._prefetchQueue.length === 0) return
     var next = root._prefetchQueue[0]
     root._prefetchQueue = root._prefetchQueue.slice(1)
@@ -467,7 +478,7 @@ Item {
   readonly property int pollCount: 5
 
   function startPoll() {
-    if (pollProc.running) return
+    if (!root.backgroundRefreshEnabled || pollProc.running) return
     pollProc.command = [root.fetchReviewsHelper,
       "https://www.nrk.no/komponenter/api/autonomous-content/plugs.json?type=reviews&count=" + root.pollCount]
     pollProc.running = true
@@ -478,7 +489,7 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (!root.settingsLoaded) return
+        if (!root.settingsLoaded || !root.backgroundRefreshEnabled) return
         try {
           var data = JSON.parse(String(text || ""))
           var plugs = ((data && data.plugs) || []).filter(function(p) { return p && p.url && p.title })
