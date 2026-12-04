@@ -88,7 +88,14 @@ Item {
   readonly property string settingsPath: Quickshell.env("HOME") + "/.local/state/omarchy/settings/nrkreviews.json"
   readonly property string _atomicWritePy:
     "import os, sys, tempfile\n"
-    + "target, data = sys.argv[1], sys.argv[2].encode('utf-8')\n"
+    + "MAX_BYTES = 65536\n"
+    + "target = sys.argv[1]\n"
+    + "raw = sys.stdin.buffer.readline(MAX_BYTES + 1)\n"
+    + "if not raw or len(raw) > MAX_BYTES or not raw.endswith(b'\\n'):\n"
+    + "    sys.exit(1)\n"
+    + "data = raw[:-1]\n"
+    + "if not data:\n"
+    + "    sys.exit(1)\n"
     + "parent = os.path.dirname(target)\n"
     + "os.makedirs(parent, exist_ok=True)\n"
     + "fd, tmp = tempfile.mkstemp(prefix='.nrkreviews.', suffix='.tmp', dir=parent)\n"
@@ -317,7 +324,15 @@ Item {
 
   Process {
     id: saveSettingsProc
+    property string _stdinPayload: ""
+    stdinEnabled: true
+    onStarted: {
+      var text = _stdinPayload
+      _stdinPayload = ""
+      write(text + "\n")
+    }
     onExited: function(exitCode) {
+      _stdinPayload = ""
       var committed = root._inFlightSettings
       var committedJson = root._inFlightJson
       root._inFlightSettings = null
@@ -377,7 +392,8 @@ Item {
     }
     root._inFlightSettings = frozen
     root._inFlightJson = payload
-    saveSettingsProc.command = ["python3", "-c", root._atomicWritePy, root.settingsPath, payload]
+    saveSettingsProc._stdinPayload = payload
+    saveSettingsProc.command = ["python3", "-c", root._atomicWritePy, root.settingsPath]
     saveSettingsProc.running = true
     return true
   }
