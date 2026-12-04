@@ -89,6 +89,7 @@ Item {
   property var _inFlightSettings: null
   property string _inFlightJson: ""
   property var _queuedSettings: null
+  property bool _flushScheduled: false
   property string settingsErrorKey: ""
   signal settingsSaveFailed()
 
@@ -165,6 +166,7 @@ Item {
   }
 
   function applyFailClosedDefaults() {
+    root._lastSavedJson = ""
     root._queuedSettings = null
     root.lastSeenUrl = ""
     root.seenUrls = []
@@ -181,6 +183,7 @@ Item {
   }
 
   function applyFirstRunDefaults() {
+    root._lastSavedJson = ""
     root._queuedSettings = null
     root.lastSeenUrl = ""
     root.seenUrls = []
@@ -299,10 +302,9 @@ Item {
       } else {
         root.settingsErrorKey = ""
       }
-      if (root._queuedSettings) {
-        var next = root._queuedSettings
-        root._queuedSettings = null
-        root._startSettingsWrite(next)
+      if (root._queuedSettings && !root._flushScheduled) {
+        root._flushScheduled = true
+        Qt.callLater(root._drainSettingsQueue)
       }
     }
     onSaveFailed: function(error) {
@@ -314,7 +316,7 @@ Item {
       root.settingsErrorKey = "settingsSaveFailed"
       root.settingsSaveFailed()
     }
-    onFileChanged: if (!root._inFlightSettings) reload()
+    onFileChanged: if (!root._inFlightSettings && !root._flushScheduled) reload()
   }
 
   // FileView's implicit first read can race component construction and
@@ -323,6 +325,14 @@ Item {
     interval: 1200
     running: !root.settingsLoaded
     onTriggered: if (!root.settingsLoaded) settingsFile.reload()
+  }
+
+  function _drainSettingsQueue() {
+    root._flushScheduled = false
+    if (!root.settingsLoaded || root._inFlightSettings || !root._queuedSettings) return
+    var next = root._queuedSettings
+    root._queuedSettings = null
+    root._startSettingsWrite(next)
   }
 
   function _startSettingsWrite(snap) {
@@ -339,6 +349,14 @@ Item {
       prefetchThumbnailsEnabled: frozen.prefetchThumbnailsEnabled,
       languageOverride: frozen.languageOverride
     })
+    if (root._lastSavedJson !== "" && payload === root._lastSavedJson) {
+      // FileView.setText() is a no-op for byte-identical content and will not
+      // emit onSaved; settle immediately since these exact bytes are already
+      // persisted on disk.
+      root.settingsErrorKey = ""
+      root.applySettingsSnapshot(frozen, true)
+      return true
+    }
     root._inFlightSettings = frozen
     root._inFlightJson = payload
     settingsFile.setText(payload)
@@ -347,7 +365,7 @@ Item {
 
   function enqueueSettingsSnapshot(snap) {
     if (!root.settingsLoaded) return false
-    if (root._inFlightSettings) {
+    if (root._inFlightSettings || root._flushScheduled) {
       root._queuedSettings = root.cloneSettingsSnapshot(snap)
       return true
     }
