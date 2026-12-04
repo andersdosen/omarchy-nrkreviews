@@ -87,6 +87,7 @@ Item {
   property string lastSeenUrl: ""
   property var seenUrls: []
   property bool settingsLoaded: false
+  property bool _hasLoadedExistingSettings: false
   property bool historyLoaded: false
   property bool hasUnseen: false
   property int openPanelCount: 0
@@ -334,6 +335,7 @@ Item {
         if (!root._inFlightSettings) root._queuedSettings = null
         root._lastSavedJson = raw
         root.settingsErrorKey = ""
+        root._hasLoadedExistingSettings = true
         root.settingsLoaded = true
         root.applySettingsSnapshot({
           backgroundRefreshEnabled: typeof data.backgroundRefreshEnabled === "boolean"
@@ -354,18 +356,21 @@ Item {
       }
     }
     onLoadFailed: function(error) {
-      if (error === FileViewError.FileNotFound) {
+      if (error === FileViewError.FileNotFound && !root._hasLoadedExistingSettings) {
         // FileView can report FileNotFound when a parent directory lacks
-        // search permission (EACCES). Confirm ENOENT via lstat before
-        // applying first-run defaults; keep background work off meanwhile.
+        // search permission (EACCES). Suspend background work and confirm
+        // ENOENT via lstat before applying first-run defaults.
+        root.settingsLoaded = false
+        root.stopBackgroundWork()
         if (!verifySettingsAbsentProc.running) {
           verifySettingsAbsentProc._activeCheck = true
           verifySettingsAbsentProc.command = ["python3", "-c", root._checkAbsentPy, root.settingsPath]
           verifySettingsAbsentProc.running = true
         }
       } else {
-        // Real I/O or permission error: keep background requests off and
-        // surface the failure in Settings.
+        // Real I/O or permission error, or removal of previously loaded
+        // preferences: fail closed so background requests stay off and never
+        // re-enable an opted-out user.
         verifySettingsAbsentProc._activeCheck = false
         verifySettingsAbsentProc.running = false
         root.applyFailClosedDefaults()
@@ -380,7 +385,7 @@ Item {
     onExited: function(exitCode) {
       if (!_activeCheck) return
       _activeCheck = false
-      if (exitCode === 0) {
+      if (exitCode === 0 && !root._hasLoadedExistingSettings) {
         root.applyFirstRunDefaults()
       } else {
         root.applyFailClosedDefaults()
@@ -394,8 +399,6 @@ Item {
     watchChanges: true
     printErrors: false
     onLoaded: {
-      verifySettingsAbsentProc._activeCheck = false
-      verifySettingsAbsentProc.running = false
       var raw = String(text() || "")
       if (root.historyLoaded
           && (raw === root._lastSavedHistoryJson || (root._inFlightHistoryJson !== "" && raw === root._inFlightHistoryJson)))
@@ -443,6 +446,7 @@ Item {
       root._inFlightJson = ""
       if (exitCode === 0 && committed) {
         root._lastSavedJson = committedJson
+        root._hasLoadedExistingSettings = true
         root.settingsErrorKey = ""
         root.applySettingsSnapshot(committed, true)
         if (root._queuedSettings && !root._flushScheduled) {
