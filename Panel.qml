@@ -162,7 +162,7 @@ Panel {
   function copyLink(item) {
     var url = root.reviewUrl(item)
     if (!url || !root.isTrustedReviewUrl(url)) return
-    Util.execDetached("printf %s " + Util.shellQuote(url) + " | wl-copy")
+    Util.execArgv(["wl-copy", "-n", "--", url])
     root.copiedUrl = url
     copiedTimer.restart()
   }

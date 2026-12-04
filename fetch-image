@@ -128,11 +128,11 @@ if [[ -s "$out" ]]; then
   if validate_image_file "$out"; then
     exit 0
   fi
-  rm -f "$out"
+  rm -f -- "$out"
 fi
 
-out_dir=$(dirname "$out")
-if ! mkdir -p "$out_dir"; then
+out_dir=$(dirname -- "$out")
+if ! mkdir -p -- "$out_dir"; then
   echo "fetch-image: failed to create cache directory: $out_dir" >&2
   exit 1
 fi
@@ -168,7 +168,7 @@ while :; do
     --max-filesize "$max_bytes" \
     --max-redirs 0 \
     -D - -o "$tmp" \
-    "$url")
+    -- "$url")
   status=$?
 
   if [[ $status -ne 0 ]]; then
@@ -216,7 +216,7 @@ while :; do
         echo "fetch-image: invalid image format or decoded dimensions exceed limit" >&2
         exit 1
       fi
-      if ! mv "$tmp" "$out"; then
+      if ! mv -- "$tmp" "$out"; then
         echo "fetch-image: failed to move temp file into place" >&2
         exit 1
       fi

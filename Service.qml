@@ -85,12 +85,30 @@ Item {
   property bool settingsLoaded: false
   property bool hasUnseen: false
   property int openPanelCount: 0
+  readonly property string settingsPath: Quickshell.env("HOME") + "/.local/state/omarchy/settings/nrkreviews.json"
+  readonly property string _atomicWritePy:
+    "import os, sys, tempfile\n"
+    + "target, data = sys.argv[1], sys.argv[2].encode('utf-8')\n"
+    + "parent = os.path.dirname(target)\n"
+    + "os.makedirs(parent, exist_ok=True)\n"
+    + "fd, tmp = tempfile.mkstemp(prefix='.nrkreviews.', suffix='.tmp', dir=parent)\n"
+    + "try:\n"
+    + "    with os.fdopen(fd, 'wb') as f:\n"
+    + "        f.write(data)\n"
+    + "        f.flush()\n"
+    + "        os.fsync(f.fileno())\n"
+    + "    os.replace(tmp, target)\n"
+    + "except BaseException:\n"
+    + "    try:\n"
+    + "        os.unlink(tmp)\n"
+    + "    except OSError:\n"
+    + "        pass\n"
+    + "    raise\n"
   property string _lastSavedJson: ""
   property var _inFlightSettings: null
   property string _inFlightJson: ""
   property var _queuedSettings: null
   property bool _flushScheduled: false
-  property bool _reconcilingAfterSaveFailure: false
   property string settingsErrorKey: ""
   signal settingsSaveFailed()
 
@@ -169,7 +187,6 @@ Item {
   function applyFailClosedDefaults() {
     root._lastSavedJson = ""
     root._queuedSettings = null
-    root._reconcilingAfterSaveFailure = false
     root.lastSeenUrl = ""
     root.seenUrls = []
     root.hasUnseen = false
@@ -187,7 +204,6 @@ Item {
   function applyFirstRunDefaults() {
     root._lastSavedJson = ""
     root._queuedSettings = null
-    root._reconcilingAfterSaveFailure = false
     root.lastSeenUrl = ""
     root.seenUrls = []
     root.hasUnseen = false
@@ -239,19 +255,19 @@ Item {
     return false
   }
 
+  // FileView is used strictly for reading and watching external edits; all
+  // writes go through saveSettingsProc so atomic commit failures (fsync /
+  // rename) are propagated via exit code rather than masked by QSaveFile.
   FileView {
     id: settingsFile
-    path: Quickshell.env("HOME") + "/.local/state/omarchy/settings/nrkreviews.json"
+    path: root.settingsPath
     watchChanges: true
-    atomicWrites: true
     printErrors: false
     onLoaded: {
-      var wasReconciling = root._reconcilingAfterSaveFailure
       var raw = String(text() || "")
-      if (root.settingsLoaded && !wasReconciling
+      if (root.settingsLoaded
           && (raw === root._lastSavedJson || (root._inFlightJson !== "" && raw === root._inFlightJson)))
         return
-      root._reconcilingAfterSaveFailure = false
       try {
         var data = JSON.parse(raw)
         if (!data || typeof data !== "object" || Array.isArray(data))
@@ -262,9 +278,9 @@ Item {
               .filter(function(u) { return typeof u === "string" && u.length > 0 })
               .slice(0, root.pollCount)
           : (lastUrl ? [lastUrl] : [])
-        if (!root._inFlightSettings && !wasReconciling) root._queuedSettings = null
+        if (!root._inFlightSettings) root._queuedSettings = null
         root._lastSavedJson = raw
-        if (!wasReconciling) root.settingsErrorKey = ""
+        root.settingsErrorKey = ""
         root.settingsLoaded = true
         root.applySettingsSnapshot({
           lastSeenUrl: lastUrl,
@@ -281,10 +297,6 @@ Item {
             ? data.prefetchThumbnailsEnabled : true,
           languageOverride: typeof data.languageOverride === "string" ? data.languageOverride : ""
         }, false)
-        if (wasReconciling && root._queuedSettings && !root._flushScheduled) {
-          root._flushScheduled = true
-          Qt.callLater(root._drainSettingsQueue)
-        }
       } catch (e) {
         // Corrupt or unreadable preference file: fail closed so background
         // requests do not silently resume if the user had turned them off.
@@ -292,55 +304,40 @@ Item {
       }
     }
     onLoadFailed: function(error) {
-      var wasReconciling = root._reconcilingAfterSaveFailure
-      var queuedRetry = wasReconciling ? root._queuedSettings : null
       if (error === FileViewError.FileNotFound) {
         root.applyFirstRunDefaults()
-        if (wasReconciling) {
-          root.settingsErrorKey = "settingsSaveFailed"
-          if (queuedRetry && !root._flushScheduled) {
-            root._queuedSettings = queuedRetry
-            root._flushScheduled = true
-            Qt.callLater(root._drainSettingsQueue)
-          }
-        }
       } else {
         // Real I/O or permission error: keep background requests off and
         // surface the failure in Settings.
         root.applyFailClosedDefaults()
       }
     }
-    onSaved: {
+    onFileChanged: if (!root._inFlightSettings && !root._flushScheduled) reload()
+  }
+
+  Process {
+    id: saveSettingsProc
+    onExited: function(exitCode) {
       var committed = root._inFlightSettings
       var committedJson = root._inFlightJson
       root._inFlightSettings = null
       root._inFlightJson = ""
-      if (committed) {
+      if (exitCode === 0 && committed) {
         root._lastSavedJson = committedJson
         root.settingsErrorKey = ""
         root.applySettingsSnapshot(committed, true)
+        if (root._queuedSettings && !root._flushScheduled) {
+          root._flushScheduled = true
+          Qt.callLater(root._drainSettingsQueue)
+        }
       } else {
-        root.settingsErrorKey = ""
-      }
-      if (root._queuedSettings && !root._flushScheduled) {
-        root._flushScheduled = true
-        Qt.callLater(root._drainSettingsQueue)
+        // Leave committed UI properties at their last persisted values so
+        // switches never falsely claim a change was saved.
+        root._queuedSettings = null
+        root.settingsErrorKey = "settingsSaveFailed"
+        root.settingsSaveFailed()
       }
     }
-    onSaveFailed: function(error) {
-      // Leave committed UI properties at their last persisted values so
-      // switches never falsely claim a change was saved. Reload the actual
-      // file after this callback returns so FileView's cached text does not
-      // retain the failed write bytes and swallow a subsequent retry.
-      root._inFlightSettings = null
-      root._inFlightJson = ""
-      root._queuedSettings = null
-      root._reconcilingAfterSaveFailure = true
-      root.settingsErrorKey = "settingsSaveFailed"
-      root.settingsSaveFailed()
-      Qt.callLater(root._reconcileAfterSaveFailure)
-    }
-    onFileChanged: if (!root._inFlightSettings && !root._flushScheduled && !root._reconcilingAfterSaveFailure) reload()
   }
 
   // FileView's implicit first read can race component construction and
@@ -351,21 +348,16 @@ Item {
     onTriggered: if (!root.settingsLoaded) settingsFile.reload()
   }
 
-  function _reconcileAfterSaveFailure() {
-    if (!root._reconcilingAfterSaveFailure) return
-    settingsFile.reload()
-  }
-
   function _drainSettingsQueue() {
     root._flushScheduled = false
-    if (!root.settingsLoaded || root._inFlightSettings || root._reconcilingAfterSaveFailure || !root._queuedSettings) return
+    if (!root.settingsLoaded || root._inFlightSettings || !root._queuedSettings) return
     var next = root._queuedSettings
     root._queuedSettings = null
     root._startSettingsWrite(next)
   }
 
   function _startSettingsWrite(snap) {
-    if (!root.settingsLoaded || root._reconcilingAfterSaveFailure) return false
+    if (!root.settingsLoaded) return false
     var frozen = root.cloneSettingsSnapshot(snap)
     var payload = JSON.stringify({
       lastSeenUrl: frozen.lastSeenUrl,
@@ -379,22 +371,20 @@ Item {
       languageOverride: frozen.languageOverride
     })
     if (root._lastSavedJson !== "" && payload === root._lastSavedJson) {
-      // FileView.setText() is a no-op for byte-identical content and will not
-      // emit onSaved; settle immediately since these exact bytes are already
-      // persisted on disk.
       root.settingsErrorKey = ""
       root.applySettingsSnapshot(frozen, true)
       return true
     }
     root._inFlightSettings = frozen
     root._inFlightJson = payload
-    settingsFile.setText(payload)
+    saveSettingsProc.command = ["python3", "-c", root._atomicWritePy, root.settingsPath, payload]
+    saveSettingsProc.running = true
     return true
   }
 
   function enqueueSettingsSnapshot(snap) {
     if (!root.settingsLoaded) return false
-    if (root._inFlightSettings || root._flushScheduled || root._reconcilingAfterSaveFailure) {
+    if (root._inFlightSettings || root._flushScheduled) {
       root._queuedSettings = root.cloneSettingsSnapshot(snap)
       return true
     }
@@ -402,6 +392,7 @@ Item {
   }
 
   function persistSettings() {
+    if (root.settingsErrorKey === "settingsLoadFailed") return
     var next = root.cloneSettingsSnapshot(root.latestDesiredSettings())
     next.lastSeenUrl = root.lastSeenUrl
     next.seenUrls = Array.isArray(root.seenUrls) ? root.seenUrls.slice() : []

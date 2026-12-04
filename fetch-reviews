@@ -44,7 +44,7 @@ curl -sS \
   --max-time "$timeout" \
   --max-filesize "$max_bytes" \
   -D "$header_file" \
-  "$url" | head -c $((max_bytes + 1)) >"$tmp"
+  -- "$url" | head -c $((max_bytes + 1)) >"$tmp"
 status=${PIPESTATUS[0]}
 
 if [[ $status -ne 0 ]]; then
