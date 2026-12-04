@@ -62,5 +62,7 @@
   "scoreFilterNoMatches": "Ei osumia tällä sivulla",
   "languageLabel": "Kieli",
   "languageSystem": "Järjestelmä",
-  "visitGithubLabel": "Käy laajennuksen GitHub-sivulla"
+  "visitGithubLabel": "Käy laajennuksen GitHub-sivulla",
+  "settingsLoadFailed": "Tallennettuja asetuksia ei voitu lukea — taustapäivitys on pois päältä",
+  "settingsSaveFailed": "Asetuksia ei voitu tallentaa — muutosta ei tallennettu"
 }

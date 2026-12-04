@@ -86,21 +86,95 @@ Item {
   property bool hasUnseen: false
   property int openPanelCount: 0
   property string _lastWrittenJson: ""
+  property var _pendingSettings: null
+  property string settingsErrorKey: ""
+  signal settingsSaveFailed()
 
   // Options the settings-panel slider snaps to (minutes).
+  // Fail closed (false) until settingsFile finishes loading so background
+  // requests never start before a persisted "off" preference is read.
   readonly property var refreshIntervalOptions: [10, 20, 30, 60]
-  property bool backgroundRefreshEnabled: true
+  property bool backgroundRefreshEnabled: false
   property int refreshIntervalMinutes: 20
   property bool notificationsEnabled: true
   // Empty array means "notify for all categories".
   property var notifyCategories: []
   // Prefetch thumbnails for polled reviews in the background (on by default
-  // while background refresh is enabled; toggleable in Settings).
-  property bool prefetchThumbnailsEnabled: true
+  // on first run while background refresh is enabled; fails closed on read error).
+  property bool prefetchThumbnailsEnabled: false
 
   // "" means "System" (follow Omarchy's I18n.language); otherwise a code from
   // Catalog.qml.
   property string languageOverride: ""
+
+  function currentSettingsSnapshot() {
+    return {
+      lastSeenUrl: root.lastSeenUrl,
+      seenUrls: Array.isArray(root.seenUrls) ? root.seenUrls.slice() : [],
+      hasUnseen: root.hasUnseen,
+      backgroundRefreshEnabled: root.backgroundRefreshEnabled,
+      refreshIntervalMinutes: root.refreshIntervalMinutes,
+      notificationsEnabled: root.notificationsEnabled,
+      notifyCategories: Array.isArray(root.notifyCategories) ? root.notifyCategories.slice() : [],
+      prefetchThumbnailsEnabled: root.prefetchThumbnailsEnabled,
+      languageOverride: root.languageOverride
+    }
+  }
+
+  function applySettingsSnapshot(snap, allowPrefetchKickoff) {
+    var prevPrefetch = root.prefetchThumbnailsEnabled
+    root.lastSeenUrl = snap.lastSeenUrl
+    root.seenUrls = snap.seenUrls
+    root.hasUnseen = snap.hasUnseen
+    root.backgroundRefreshEnabled = snap.backgroundRefreshEnabled
+    root.refreshIntervalMinutes = snap.refreshIntervalMinutes
+    root.notificationsEnabled = snap.notificationsEnabled
+    root.notifyCategories = snap.notifyCategories
+    root.prefetchThumbnailsEnabled = snap.prefetchThumbnailsEnabled
+    root.languageOverride = snap.languageOverride
+    if (root.backgroundRefreshEnabled) {
+      root.startResumeWatcher()
+      if (!root.prefetchThumbnailsEnabled) {
+        root.stopThumbnailPrefetch()
+      } else if (allowPrefetchKickoff && !prevPrefetch && root.cachedAllResults.length > 0) {
+        root.enqueueThumbnailPrefetch(root.cachedAllResults.slice(0, root.pollCount))
+      }
+    } else {
+      root.stopBackgroundWork()
+    }
+  }
+
+  function applyFailClosedDefaults() {
+    root._pendingSettings = null
+    root.lastSeenUrl = ""
+    root.seenUrls = []
+    root.hasUnseen = false
+    root.backgroundRefreshEnabled = false
+    root.refreshIntervalMinutes = 20
+    root.notificationsEnabled = true
+    root.notifyCategories = []
+    root.prefetchThumbnailsEnabled = false
+    root.languageOverride = ""
+    root.settingsErrorKey = "settingsLoadFailed"
+    root.settingsLoaded = true
+    root.stopBackgroundWork()
+  }
+
+  function applyFirstRunDefaults() {
+    root._pendingSettings = null
+    root.lastSeenUrl = ""
+    root.seenUrls = []
+    root.hasUnseen = false
+    root.backgroundRefreshEnabled = true
+    root.refreshIntervalMinutes = 20
+    root.notificationsEnabled = true
+    root.notifyCategories = []
+    root.prefetchThumbnailsEnabled = true
+    root.languageOverride = ""
+    root.settingsErrorKey = ""
+    root.settingsLoaded = true
+    root.startResumeWatcher()
+  }
 
   readonly property var categoryTypesMap: ({
     list: [],
@@ -150,54 +224,64 @@ Item {
       if (root.settingsLoaded && raw === root._lastWrittenJson) return
       try {
         var data = JSON.parse(raw)
-        root.lastSeenUrl = (data && typeof data.lastSeenUrl === "string") ? data.lastSeenUrl : ""
-        if (data && Array.isArray(data.seenUrls)) {
-          root.seenUrls = data.seenUrls
-            .filter(function(u) { return typeof u === "string" && u.length > 0 })
-            .slice(0, root.pollCount)
-        } else {
-          root.seenUrls = root.lastSeenUrl ? [root.lastSeenUrl] : []
-        }
-        root.hasUnseen = data && typeof data.hasUnseen === "boolean" ? data.hasUnseen : false
-        root.backgroundRefreshEnabled = data && typeof data.backgroundRefreshEnabled === "boolean"
-          ? data.backgroundRefreshEnabled : true
-        root.refreshIntervalMinutes = data && root.refreshIntervalOptions.indexOf(data.refreshIntervalMinutes) >= 0
-          ? data.refreshIntervalMinutes : 20
-        root.notificationsEnabled = data && typeof data.notificationsEnabled === "boolean"
-          ? data.notificationsEnabled : true
-        root.notifyCategories = data ? root.sanitizeNotifyCategories(data.notifyCategories) : []
-        root.prefetchThumbnailsEnabled = data && typeof data.prefetchThumbnailsEnabled === "boolean"
-          ? data.prefetchThumbnailsEnabled : true
-        root.languageOverride = (data && typeof data.languageOverride === "string") ? data.languageOverride : ""
+        if (!data || typeof data !== "object" || Array.isArray(data))
+          throw new Error("invalid settings object")
+        var lastUrl = (typeof data.lastSeenUrl === "string") ? data.lastSeenUrl : ""
+        var seen = Array.isArray(data.seenUrls)
+          ? data.seenUrls
+              .filter(function(u) { return typeof u === "string" && u.length > 0 })
+              .slice(0, root.pollCount)
+          : (lastUrl ? [lastUrl] : [])
+        root._pendingSettings = null
+        root.settingsErrorKey = ""
+        root.settingsLoaded = true
+        root.applySettingsSnapshot({
+          lastSeenUrl: lastUrl,
+          seenUrls: seen,
+          hasUnseen: typeof data.hasUnseen === "boolean" ? data.hasUnseen : false,
+          backgroundRefreshEnabled: typeof data.backgroundRefreshEnabled === "boolean"
+            ? data.backgroundRefreshEnabled : true,
+          refreshIntervalMinutes: root.refreshIntervalOptions.indexOf(data.refreshIntervalMinutes) >= 0
+            ? data.refreshIntervalMinutes : 20,
+          notificationsEnabled: typeof data.notificationsEnabled === "boolean"
+            ? data.notificationsEnabled : true,
+          notifyCategories: root.sanitizeNotifyCategories(data.notifyCategories),
+          prefetchThumbnailsEnabled: typeof data.prefetchThumbnailsEnabled === "boolean"
+            ? data.prefetchThumbnailsEnabled : true,
+          languageOverride: typeof data.languageOverride === "string" ? data.languageOverride : ""
+        }, false)
       } catch (e) {
-        root.lastSeenUrl = ""
-        root.seenUrls = []
-        root.hasUnseen = false
-        root.backgroundRefreshEnabled = true
-        root.refreshIntervalMinutes = 20
-        root.notificationsEnabled = true
-        root.notifyCategories = []
-        root.prefetchThumbnailsEnabled = true
-        root.languageOverride = ""
+        // Corrupt or unreadable preference file: fail closed so background
+        // requests do not silently resume if the user had turned them off.
+        root.applyFailClosedDefaults()
       }
-      root.settingsLoaded = true
-      if (root.backgroundRefreshEnabled) root.startResumeWatcher()
-      else root.stopBackgroundWork()
-      if (!root.prefetchThumbnailsEnabled) root.stopThumbnailPrefetch()
     }
-    onLoadFailed: {
-      root.lastSeenUrl = ""
-      root.seenUrls = []
-      root.hasUnseen = false
-      root.backgroundRefreshEnabled = true
-      root.refreshIntervalMinutes = 20
-      root.notificationsEnabled = true
-      root.notifyCategories = []
-      root.prefetchThumbnailsEnabled = true
-      root.languageOverride = ""
-      root.settingsLoaded = true
-      if (root.backgroundRefreshEnabled) root.startResumeWatcher()
-      else root.stopBackgroundWork()
+    onLoadFailed: function(error) {
+      if (error === FileViewError.FileNotFound) {
+        root.applyFirstRunDefaults()
+      } else {
+        // Real I/O or permission error: keep background requests off and
+        // surface the failure in Settings.
+        root.applyFailClosedDefaults()
+      }
+    }
+    onSaved: {
+      if (root._pendingSettings) {
+        var committed = root._pendingSettings
+        root._pendingSettings = null
+        root.settingsErrorKey = ""
+        root.applySettingsSnapshot(committed, true)
+      } else {
+        root.settingsErrorKey = ""
+      }
+    }
+    onSaveFailed: function(error) {
+      // Leave committed UI properties at their last persisted values so
+      // switches never falsely claim a change was saved.
+      root._pendingSettings = null
+      root._lastWrittenJson = ""
+      root.settingsErrorKey = "settingsSaveFailed"
+      root.settingsSaveFailed()
     }
     onFileChanged: reload()
   }
@@ -210,70 +294,94 @@ Item {
     onTriggered: if (!root.settingsLoaded) settingsFile.reload()
   }
 
-  function persistSettings() {
-    if (!root.settingsLoaded) return
+  function writeSettingsSnapshot(snap) {
+    if (!root.settingsLoaded) return false
     var payload = JSON.stringify({
-      lastSeenUrl: root.lastSeenUrl,
-      seenUrls: root.seenUrls,
-      hasUnseen: root.hasUnseen,
-      backgroundRefreshEnabled: root.backgroundRefreshEnabled,
-      refreshIntervalMinutes: root.refreshIntervalMinutes,
-      notificationsEnabled: root.notificationsEnabled,
-      notifyCategories: root.notifyCategories,
-      prefetchThumbnailsEnabled: root.prefetchThumbnailsEnabled,
-      languageOverride: root.languageOverride
+      lastSeenUrl: snap.lastSeenUrl,
+      seenUrls: snap.seenUrls,
+      hasUnseen: snap.hasUnseen,
+      backgroundRefreshEnabled: snap.backgroundRefreshEnabled,
+      refreshIntervalMinutes: snap.refreshIntervalMinutes,
+      notificationsEnabled: snap.notificationsEnabled,
+      notifyCategories: snap.notifyCategories,
+      prefetchThumbnailsEnabled: snap.prefetchThumbnailsEnabled,
+      languageOverride: snap.languageOverride
     })
     root._lastWrittenJson = payload
     settingsFile.setText(payload)
+    return true
+  }
+
+  function persistSettings() {
+    if (root._pendingSettings) {
+      root._pendingSettings.lastSeenUrl = root.lastSeenUrl
+      root._pendingSettings.seenUrls = Array.isArray(root.seenUrls) ? root.seenUrls.slice() : []
+      root._pendingSettings.hasUnseen = root.hasUnseen
+      root.writeSettingsSnapshot(root._pendingSettings)
+      return
+    }
+    root.writeSettingsSnapshot(root.currentSettingsSnapshot())
+  }
+
+  function requestSettingsUpdate(patch) {
+    if (!root.settingsLoaded) return
+    var base = root._pendingSettings ? root._pendingSettings : root.currentSettingsSnapshot()
+    var next = {
+      lastSeenUrl: base.lastSeenUrl,
+      seenUrls: base.seenUrls.slice(),
+      hasUnseen: base.hasUnseen,
+      backgroundRefreshEnabled: base.backgroundRefreshEnabled,
+      refreshIntervalMinutes: base.refreshIntervalMinutes,
+      notificationsEnabled: base.notificationsEnabled,
+      notifyCategories: base.notifyCategories.slice(),
+      prefetchThumbnailsEnabled: base.prefetchThumbnailsEnabled,
+      languageOverride: base.languageOverride
+    }
+    for (var k in patch) next[k] = patch[k]
+    root._pendingSettings = next
+    root.writeSettingsSnapshot(next)
   }
 
   function setLanguageOverride(code) {
     var next = String(code || "")
-    if (next === root.languageOverride) return
-    root.languageOverride = next
-    root.persistSettings()
+    var cur = root._pendingSettings ? root._pendingSettings.languageOverride : root.languageOverride
+    if (next === cur) return
+    root.requestSettingsUpdate({ languageOverride: next })
   }
 
   function setBackgroundRefreshEnabled(enabled) {
     var next = !!enabled
-    if (next === root.backgroundRefreshEnabled) return
-    root.backgroundRefreshEnabled = next
-    root.persistSettings()
-    if (next) root.startResumeWatcher()
-    else root.stopBackgroundWork()
+    var cur = root._pendingSettings ? root._pendingSettings.backgroundRefreshEnabled : root.backgroundRefreshEnabled
+    if (next === cur) return
+    root.requestSettingsUpdate({ backgroundRefreshEnabled: next })
   }
 
   function setRefreshIntervalMinutes(minutes) {
     if (root.refreshIntervalOptions.indexOf(minutes) < 0) return
-    if (minutes === root.refreshIntervalMinutes) return
-    root.refreshIntervalMinutes = minutes
-    root.persistSettings()
+    var cur = root._pendingSettings ? root._pendingSettings.refreshIntervalMinutes : root.refreshIntervalMinutes
+    if (minutes === cur) return
+    root.requestSettingsUpdate({ refreshIntervalMinutes: minutes })
   }
 
   function setNotificationsEnabled(enabled) {
     var next = !!enabled
-    if (next === root.notificationsEnabled) return
-    root.notificationsEnabled = next
-    root.persistSettings()
+    var cur = root._pendingSettings ? root._pendingSettings.notificationsEnabled : root.notificationsEnabled
+    if (next === cur) return
+    root.requestSettingsUpdate({ notificationsEnabled: next })
   }
 
   function setNotifyCategories(categories) {
     var next = root.sanitizeNotifyCategories(categories)
-    if (JSON.stringify(next) === JSON.stringify(root.notifyCategories)) return
-    root.notifyCategories = next
-    root.persistSettings()
+    var cur = root._pendingSettings ? root._pendingSettings.notifyCategories : root.notifyCategories
+    if (JSON.stringify(next) === JSON.stringify(cur)) return
+    root.requestSettingsUpdate({ notifyCategories: next })
   }
 
   function setPrefetchThumbnailsEnabled(enabled) {
     var next = !!enabled
-    if (next === root.prefetchThumbnailsEnabled) return
-    root.prefetchThumbnailsEnabled = next
-    root.persistSettings()
-    if (!next) {
-      root.stopThumbnailPrefetch()
-    } else if (root.backgroundRefreshEnabled && root.cachedAllResults.length > 0) {
-      root.enqueueThumbnailPrefetch(root.cachedAllResults.slice(0, root.pollCount))
-    }
+    var cur = root._pendingSettings ? root._pendingSettings.prefetchThumbnailsEnabled : root.prefetchThumbnailsEnabled
+    if (next === cur) return
+    root.requestSettingsUpdate({ prefetchThumbnailsEnabled: next })
   }
 
   function panelOpened() {

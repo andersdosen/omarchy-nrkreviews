@@ -62,5 +62,7 @@
   "scoreFilterNoMatches": "Inga träffar på den här sidan",
   "languageLabel": "Språk",
   "languageSystem": "System",
-  "visitGithubLabel": "Besök pluginet på GitHub"
+  "visitGithubLabel": "Besök pluginet på GitHub",
+  "settingsLoadFailed": "Kunde inte läsa sparade inställningar — bakgrundsuppdatering är avstängd",
+  "settingsSaveFailed": "Kunde inte spara inställningar — ändringen sparades inte"
 }

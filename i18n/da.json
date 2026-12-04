@@ -62,5 +62,7 @@
   "scoreFilterNoMatches": "Ingen resultater på denne side",
   "languageLabel": "Sprog",
   "languageSystem": "System",
-  "visitGithubLabel": "Besøg pluginet på GitHub"
+  "visitGithubLabel": "Besøg pluginet på GitHub",
+  "settingsLoadFailed": "Kunne ikke læse gemte indstillinger — baggrundsopdatering er slået fra",
+  "settingsSaveFailed": "Kunne ikke gemme indstillinger — ændringen blev ikke gemt"
 }

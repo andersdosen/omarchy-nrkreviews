@@ -62,5 +62,7 @@
   "scoreFilterNoMatches": "No matches on this page",
   "languageLabel": "Language",
   "languageSystem": "System",
-  "visitGithubLabel": "Visit the plugin on GitHub"
+  "visitGithubLabel": "Visit the plugin on GitHub",
+  "settingsLoadFailed": "Could not read saved settings — background refresh is off",
+  "settingsSaveFailed": "Could not save settings — change was not persisted"
 }

@@ -62,5 +62,7 @@
   "scoreFilterNoMatches": "Keine Treffer auf dieser Seite",
   "languageLabel": "Sprache",
   "languageSystem": "System",
-  "visitGithubLabel": "Plugin auf GitHub ansehen"
+  "visitGithubLabel": "Plugin auf GitHub ansehen",
+  "settingsLoadFailed": "Gespeicherte Einstellungen konnten nicht gelesen werden — Hintergrundaktualisierung ist aus",
+  "settingsSaveFailed": "Einstellungen konnten nicht gespeichert werden — Änderung wurde nicht übernommen"
 }

@@ -62,5 +62,7 @@
   "scoreFilterNoMatches": "Nessun risultato in questa pagina",
   "languageLabel": "Lingua",
   "languageSystem": "Sistema",
-  "visitGithubLabel": "Visita il plugin su GitHub"
+  "visitGithubLabel": "Visita il plugin su GitHub",
+  "settingsLoadFailed": "Impossibile leggere le impostazioni salvate — aggiornamento in background disattivato",
+  "settingsSaveFailed": "Impossibile salvare le impostazioni — la modifica non è stata salvata"
 }

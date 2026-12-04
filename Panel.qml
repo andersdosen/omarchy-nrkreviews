@@ -327,12 +327,13 @@ Panel {
 
   readonly property bool hasUnseen: svc ? svc.hasUnseen : false
   readonly property var refreshIntervalOptions: [10, 20, 30, 60]
-  readonly property bool backgroundRefreshEnabled: svc ? svc.backgroundRefreshEnabled : true
+  readonly property bool backgroundRefreshEnabled: svc ? svc.backgroundRefreshEnabled : false
   readonly property int refreshIntervalMinutes: svc ? svc.refreshIntervalMinutes : 20
   readonly property bool notificationsEnabled: svc ? svc.notificationsEnabled : true
   readonly property var notifyCategories: svc ? svc.notifyCategories : []
-  readonly property bool prefetchThumbnailsEnabled: svc ? svc.prefetchThumbnailsEnabled : true
+  readonly property bool prefetchThumbnailsEnabled: svc ? svc.prefetchThumbnailsEnabled : false
   readonly property string languageOverride: svc ? svc.languageOverride : ""
+  readonly property string settingsErrorText: svc && svc.settingsErrorKey ? root.tr(svc.settingsErrorKey) : ""
 
   Catalog {
     id: catalog
@@ -344,6 +345,15 @@ Panel {
 
   onLanguageOverrideChanged: root.resyncLanguageDropdown()
   onNotifyCategoriesChanged: root.resyncNotifyCategoriesSelect()
+
+  Connections {
+    target: root.svc
+    ignoreUnknownSignals: true
+    function onSettingsSaveFailed() {
+      root.resyncLanguageDropdown()
+      root.resyncNotifyCategoriesSelect()
+    }
+  }
 
   function setLanguageOverride(code) {
     if (root.svc) root.svc.setLanguageOverride(code)
@@ -999,6 +1009,17 @@ Panel {
                 id: settingsSection
                 width: parent.width
                 spacing: Style.space(14)
+
+                Text {
+                  visible: root.settingsErrorText !== ""
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: root.settingsErrorText
+                  color: Commons.Color.urgent
+                  wrapMode: Text.WordWrap
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall
+                }
 
                 Dropdown {
                   id: languageDropdown

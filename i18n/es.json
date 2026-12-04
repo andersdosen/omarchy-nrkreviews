@@ -62,5 +62,7 @@
   "scoreFilterNoMatches": "Sin resultados en esta página",
   "languageLabel": "Idioma",
   "languageSystem": "Sistema",
-  "visitGithubLabel": "Visitar el plugin en GitHub"
+  "visitGithubLabel": "Visitar el plugin en GitHub",
+  "settingsLoadFailed": "No se pudieron leer los ajustes guardados — la actualización en segundo plano está desactivada",
+  "settingsSaveFailed": "No se pudieron guardar los ajustes — el cambio no se guardó"
 }

@@ -62,5 +62,7 @@
   "scoreFilterNoMatches": "Ingen treff på denne siden",
   "languageLabel": "Språk",
   "languageSystem": "System",
-  "visitGithubLabel": "Besøk denne pluginen på GitHub"
+  "visitGithubLabel": "Besøk denne pluginen på GitHub",
+  "settingsLoadFailed": "Kunne ikke lese lagrede innstillinger — bakgrunnsoppdatering er slått av",
+  "settingsSaveFailed": "Kunne ikke lagre innstillinger — endringen ble ikke lagret"
 }
