@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Browse NRK's own review listings (https://www.nrk.no/anmeldelser) from the
@@ -526,7 +527,7 @@ Panel {
     width: Style.space(6)
     height: width
     radius: width / 2
-    color: Color.accent
+    color: Commons.Color.accent
   }
 
   KeyboardPanel {
@@ -700,7 +701,7 @@ Panel {
                   id: settingsButton
                   iconText: "" // nf-fa-cog
                   tooltipText: root.tr("settingsTooltip")
-                  foreground: root.showSettings ? Color.accent : root.barForeground
+                  foreground: root.showSettings ? Commons.Color.accent : root.barForeground
                   onClicked: root.showSettings = !root.showSettings
                 }
               }
@@ -721,7 +722,7 @@ Panel {
                 width: parent.width
                 label: root.tr("categoryLabel")
                 foreground: root.barForeground
-                background: Color.popups.background
+                background: Commons.Color.popups.background
                 fontFamily: Style.font.family
                 options: root.categoryOptions()
                 value: root.selectedCategory
@@ -949,7 +950,7 @@ Panel {
                   width: parent.width
                   textFormat: Text.PlainText
                   text: root.errorText
-                  color: Color.urgent
+                  color: Commons.Color.urgent
                   wrapMode: Text.WordWrap
                   font.family: Style.font.family
                   font.pixelSize: Style.font.bodySmall
@@ -1004,7 +1005,7 @@ Panel {
                   width: parent.width
                   label: root.tr("languageLabel")
                   foreground: root.barForeground
-                  background: Color.popups.background
+                  background: Commons.Color.popups.background
                   fontFamily: Style.font.family
                   options: root.languageOptions()
                   value: root.languageOverride
@@ -1102,7 +1103,7 @@ Panel {
                     label: root.tr("notifyCategoriesLabel")
                     noSelectionText: root.tr("notifyCategoriesAll")
                     foreground: root.barForeground
-                    background: Color.popups.background
+                    background: Commons.Color.popups.background
                     fontFamily: Style.font.family
                     options: root.notifyCategoryOptions()
                     values: root.notifyCategories
@@ -1299,7 +1300,7 @@ Panel {
         width: parent.width
         textFormat: Text.PlainText
         text: justCopied ? root.tr("linkCopied") : (row.item ? root.categoryLabelFor(row.item) : "")
-        color: justCopied ? Color.accent : Qt.darker(root.barForeground, 1.55)
+        color: justCopied ? Commons.Color.accent : Qt.darker(root.barForeground, 1.55)
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
         font.bold: justCopied
@@ -1314,9 +1315,9 @@ Panel {
       anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
       radius: Style.cornerRadius
-      color: row.highScore ? Util.alpha(Color.accent, 0.18) : Util.alpha(root.barForeground, 0.10)
+      color: row.highScore ? Util.alpha(Commons.Color.accent, 0.18) : Util.alpha(root.barForeground, 0.10)
       border.width: row.highScore ? 1 : 0
-      border.color: Util.alpha(Color.accent, 0.45)
+      border.color: Util.alpha(Commons.Color.accent, 0.45)
       implicitWidth: scoreBadgeRow.implicitWidth + Style.space(10)
       implicitHeight: scoreBadgeRow.implicitHeight + Style.space(6)
       width: implicitWidth
@@ -1330,7 +1331,7 @@ Panel {
         Text {
           textFormat: Text.PlainText
           text: root.diceGlyph(row.score)
-          color: row.highScore ? Color.accent : root.barForeground
+          color: row.highScore ? Commons.Color.accent : root.barForeground
           font.family: Style.font.family
           font.pixelSize: Style.font.body
           anchors.verticalCenter: parent.verticalCenter
@@ -1339,7 +1340,7 @@ Panel {
         Text {
           textFormat: Text.PlainText
           text: I18n.formatNumber(row.score)
-          color: row.highScore ? Color.accent : root.barForeground
+          color: row.highScore ? Commons.Color.accent : root.barForeground
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           font.bold: true
